@@ -64,15 +64,44 @@ final class SparkleParserDelegate: NSObject, XMLParserDelegate {
     var bestUrl: String?
     private let currentOSVersion: String
     private var currentElement = ""
+    private var currentTextBuffer = ""
     private var currentItemShortVersion: String?
     private var currentItemBuildVersion: String?
     private var currentItemUrl: String?
+    private var currentItemUrlScore: Int = -1
     private var currentItemMinOS: String?
     private var currentItemMaxOS: String?
     private var currentItemChannel: String?
+    private var currentItemOS: String?
+
+    #if arch(arm64)
+    private let isArm64Host = true
+    #else
+    private let isArm64Host = false
+    #endif
 
     init(currentOSVersion: String) {
         self.currentOSVersion = currentOSVersion
+    }
+
+    private func enclosureScore(url: String, archAttr: String) -> Int {
+        let lower = url.lowercased()
+        let arch = archAttr.lowercased()
+        if lower.contains(".delta") || lower.contains("delta.") { return -10 }
+        var score = 1
+        if !arch.isEmpty {
+            if isArm64Host && (arch.contains("arm64") || arch.contains("aarch64") || arch.contains("universal")) { score += 5 }
+            else if !isArm64Host && (arch.contains("x86_64") || arch.contains("x64") || arch.contains("intel") || arch.contains("universal")) { score += 5 }
+            else if isArm64Host && (arch == "x86_64" || arch == "x64" || arch == "intel") { return -5 }
+            else if !isArm64Host && (arch == "arm64" || arch == "aarch64") { return -5 }
+        } else {
+            if isArm64Host && (lower.contains("arm64") || lower.contains("aarch64") || lower.contains("apple-silicon")) { score += 3 }
+            else if !isArm64Host && (lower.contains("x86_64") || lower.contains("x64") || lower.contains("intel")) { score += 3 }
+            else if lower.contains("universal") { score += 2 }
+            else if isArm64Host && (lower.contains("-x64.") || lower.contains("_x64.") || lower.contains("x86_64")) { score -= 2 }
+            else if !isArm64Host && (lower.contains("arm64") || lower.contains("aarch64")) { score -= 2 }
+        }
+        return score
     }
 
     func parser(
@@ -83,23 +112,40 @@ final class SparkleParserDelegate: NSObject, XMLParserDelegate {
         attributes attributeDict: [String: String] = [:]
     ) {
         currentElement = elementName
+        currentTextBuffer = ""
         if elementName == "item" {
             currentItemShortVersion = nil
             currentItemBuildVersion = nil
             currentItemUrl = nil
+            currentItemUrlScore = -1
             currentItemMinOS = nil
             currentItemMaxOS = nil
             currentItemChannel = nil
+            currentItemOS = nil
         } else if elementName == "enclosure" {
+            let osAttr = (attributeDict["sparkle:os"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !osAttr.isEmpty && osAttr != "macos" && osAttr != "osx" {
+                return
+            }
+            if let chAttr = attributeDict["sparkle:channel"]?.trimmingCharacters(in: .whitespacesAndNewlines), !chAttr.isEmpty {
+                currentItemChannel = chAttr
+            }
             let url = attributeDict["url"] ?? ""
             let shortVer = (attributeDict["sparkle:shortVersionString"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let buildVer = (attributeDict["sparkle:version"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if let encMin = attributeDict["sparkle:minimumSystemVersion"], !encMin.isEmpty {
                 currentItemMinOS = encMin
             }
+            if let encMax = attributeDict["sparkle:maximumSystemVersion"], !encMax.isEmpty {
+                currentItemMaxOS = encMax
+            }
             let lowerPath = (URL(string: url)?.path ?? url).lowercased()
-            if url.hasPrefix("https://"), (lowerPath.hasSuffix(".zip") || lowerPath.hasSuffix(".dmg")) {
+            let archAttr = attributeDict["sparkle:architecture"] ?? attributeDict["architecture"] ?? ""
+            let score = enclosureScore(url: url, archAttr: archAttr)
+            if url.hasPrefix("https://"), (lowerPath.hasSuffix(".zip") || lowerPath.hasSuffix(".dmg")), score >= 0, score >= currentItemUrlScore {
                 currentItemUrl = url
+                currentItemUrlScore = score
+                if !osAttr.isEmpty { currentItemOS = osAttr }
                 if !shortVer.isEmpty {
                     currentItemShortVersion = shortVer
                 }
@@ -111,27 +157,35 @@ final class SparkleParserDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        switch currentElement {
-        case "sparkle:shortVersionString", "shortVersionString":
-            currentItemShortVersion = (currentItemShortVersion ?? "") + trimmed
-        case "sparkle:version", "version":
-            currentItemBuildVersion = (currentItemBuildVersion ?? "") + trimmed
-        case "sparkle:minimumSystemVersion", "minimumSystemVersion":
-            currentItemMinOS = (currentItemMinOS ?? "") + trimmed
-        case "sparkle:maximumSystemVersion", "maximumSystemVersion":
-            currentItemMaxOS = (currentItemMaxOS ?? "") + trimmed
-        case "sparkle:channel", "channel":
-            currentItemChannel = (currentItemChannel ?? "") + trimmed
-        default:
-            break
-        }
+        currentTextBuffer += string
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let trimmed = currentTextBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        currentTextBuffer = ""
         currentElement = ""
+
+        if !trimmed.isEmpty {
+            switch elementName {
+            case "sparkle:shortVersionString", "shortVersionString":
+                currentItemShortVersion = trimmed
+            case "sparkle:version", "version":
+                currentItemBuildVersion = trimmed
+            case "sparkle:minimumSystemVersion", "minimumSystemVersion":
+                currentItemMinOS = trimmed
+            case "sparkle:maximumSystemVersion", "maximumSystemVersion":
+                currentItemMaxOS = trimmed
+            case "sparkle:channel", "channel":
+                currentItemChannel = trimmed
+            default:
+                break
+            }
+        }
+
         if elementName == "item", let url = currentItemUrl {
+            if let os = currentItemOS, !os.isEmpty, os != "macos" && os != "osx" {
+                return
+            }
             let cleanShort = currentItemShortVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanBuild = currentItemBuildVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
             let chosenVer: String?
@@ -147,7 +201,7 @@ final class SparkleParserDelegate: NSObject, XMLParserDelegate {
                 chosenBuild = nil
             }
             guard let ver = chosenVer else { return }
-            if let ch = currentItemChannel?.lowercased(), !ch.isEmpty, ch != "release" {
+            if let ch = currentItemChannel?.lowercased(), !ch.isEmpty, ch != "release" && ch != "stable" && ch != "default" {
                 return
             }
             if let minOs = currentItemMinOS, !minOs.isEmpty, DepItemCompare.compare(currentOSVersion, minOs) < 0 {
@@ -183,6 +237,9 @@ enum DepItemCompare {
 
     static func splitVersion(_ raw: String) -> (core: String, build: String?) {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("version ") {
+            s = String(s.dropFirst(8)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if s.lowercased().hasPrefix("v"), s.count > 1 {
             let second = s[s.index(after: s.startIndex)]
             if second.isNumber {
@@ -191,11 +248,23 @@ enum DepItemCompare {
         }
 
         var buildPart: String? = nil
+
+        // Extract trailing parenthesized build like "1.2.3 (4567)" or "1.2.3 (build 4567)"
+        if let parenRange = s.range(of: "\\s*\\((?:build\\s*)?([0-9][0-9.]*)\\)$", options: [.regularExpression, .caseInsensitive]) {
+            let matched = String(s[parenRange])
+            let digits = matched.filter { $0.isNumber || $0 == "." }
+            if !digits.isEmpty {
+                buildPart = digits
+            }
+            s.removeSubrange(parenRange)
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
         if let commaIdx = s.firstIndex(of: ",") {
             let left = String(s[..<commaIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
             let right = String(s[s.index(after: commaIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             s = left
-            if !right.isEmpty && right.allSatisfy({ $0.isNumber }) {
+            if buildPart == nil && !right.isEmpty && right.allSatisfy({ $0.isNumber || $0 == "." }) {
                 buildPart = right
             }
         }
@@ -204,7 +273,7 @@ enum DepItemCompare {
             let left = String(s[..<plusIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
             let right = String(s[s.index(after: plusIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             s = left
-            if buildPart == nil && !right.isEmpty && right.allSatisfy({ $0.isNumber }) {
+            if buildPart == nil && !right.isEmpty && right.allSatisfy({ $0.isNumber || $0 == "." }) {
                 buildPart = right
             }
         }
@@ -242,7 +311,37 @@ enum DepItemCompare {
         return 0
     }
 
-    static func isNewer(latest: String, latestBuild: String?, thanInstalled installed: String, installedBuild: String?) -> Bool {
+    private static func compatibleBuilds(_ lb: String, _ ib: String, core: String) -> Bool {
+        if isPlaceholder(lb) || isPlaceholder(ib) { return false }
+        // Ignore generic boilerplate CFBundleVersion values ("1", "1.0") unless core itself is 1.x
+        if (ib == "1" || ib == "1.0") && !core.hasPrefix("1.") && lb != "1" && lb != "2" {
+            return false
+        }
+        // Ignore comparing identical marketing version as build ("4.2.1") against a dotless build integer ("40201")
+        let lbHasDot = lb.contains(".")
+        let ibHasDot = ib.contains(".")
+        if lbHasDot != ibHasDot {
+            return false
+        }
+        if !lbHasDot && !ibHasDot {
+            // Avoid comparing YYYYMMDD dates (8+ digits) against short build counters (<= 4 digits)
+            if (lb.count >= 8 && ib.count <= 4) || (ib.count >= 8 && lb.count <= 4) {
+                return false
+            }
+            if let li = Int(lb), let ii = Int(ib), li > 0, ii > 0 {
+                if li > ii * 50 && ii < 1000 && li > 100000 { return false }
+            }
+        }
+        return true
+    }
+
+    static func isNewer(
+        latest: String,
+        latestBuild: String?,
+        thanInstalled installed: String,
+        installedBuild: String?,
+        sourceIsCask: Bool = false
+    ) -> Bool {
         if isPlaceholder(latest) || isPlaceholder(installed) {
             return false
         }
@@ -250,6 +349,19 @@ enum DepItemCompare {
         let i = splitVersion(installed)
         let effLatestBuild = latestBuild ?? l.build
         let effInstalledBuild = installedBuild ?? i.build
+
+        // If CFBundleVersion on disk already matches latest (e.g., short="1.73.91", build="1.73.91.104" or "104")
+        if let ib = effInstalledBuild, !isPlaceholder(ib) {
+            if compare(l.core, ib) == 0 {
+                if let lb = effLatestBuild, !isPlaceholder(lb), compatibleBuilds(lb, ib, core: l.core) {
+                    return compare(lb, ib) > 0
+                }
+                return false
+            }
+            if !i.core.isEmpty && compare(l.core, i.core + "." + ib) == 0 {
+                return false
+            }
+        }
 
         // Avoid falsely comparing a dotless integer build (e.g. "50095") against a dotted marketing version ("7.0.7")
         if !l.core.contains(".") && i.core.contains(".") && l.core.allSatisfy({ $0.isNumber }) {
@@ -263,7 +375,8 @@ enum DepItemCompare {
         if coreCmp > 0 { return true }
         if coreCmp < 0 { return false }
 
-        if let lb = effLatestBuild, let ib = effInstalledBuild, !isPlaceholder(lb), !isPlaceholder(ib) {
+        // Marketing versions are identical: only compare builds for native Sparkle feeds (not Homebrew Cask comma suffixes)
+        if !sourceIsCask, let lb = effLatestBuild, let ib = effInstalledBuild, compatibleBuilds(lb, ib, core: l.core) {
             return compare(lb, ib) > 0
         }
         return false
@@ -560,32 +673,41 @@ final class UpdaterViewModel: ObservableObject {
                 if cleanVer.isEmpty && homepage == nil { continue }
 
                 let entry = VendorCatalogEntry(version: cleanVer, build: split.build, downloadUrl: dlUrl, homepage: homepage, sha256: sha)
-                var keys: [String] = []
+                var exactAppKeys: [String] = []
+                var appBaseNorms: [String] = []
                 if let artifacts = c["artifacts"] as? [[String: Any]] {
                     for art in artifacts {
                         if let apps = art["app"] as? [Any] {
                             for case let appFile as String in apps {
                                 let base = URL(fileURLWithPath: appFile).lastPathComponent.lowercased()
-                                keys.append(base)
+                                exactAppKeys.append("app:" + base)
                                 let nk = self.normalizeAppKey(base)
-                                if !nk.isEmpty { keys.append("norm:" + nk) }
+                                if !nk.isEmpty { appBaseNorms.append(nk) }
                             }
                         }
                     }
                 }
+                var secondaryKeys: [String] = []
+                for nk in appBaseNorms {
+                    secondaryKeys.append("norm:" + nk)
+                }
                 if let names = c["name"] as? [String] {
                     for n in names {
-                        keys.append("name:" + n.lowercased())
+                        secondaryKeys.append("name:" + n.lowercased())
                         let nk = self.normalizeAppKey(n)
-                        if !nk.isEmpty { keys.append("norm:" + nk) }
+                        if !nk.isEmpty && (appBaseNorms.isEmpty || appBaseNorms.contains(nk)) {
+                            secondaryKeys.append("norm:" + nk)
+                        }
                     }
                 }
                 if !tokenLower.isEmpty {
-                    keys.append("token:" + tokenLower)
+                    secondaryKeys.append("token:" + tokenLower)
                     let nk = self.normalizeAppKey(tokenLower)
-                    if !nk.isEmpty { keys.append("norm:" + nk) }
+                    if !nk.isEmpty && (appBaseNorms.isEmpty || appBaseNorms.contains(nk)) {
+                        secondaryKeys.append("norm:" + nk)
+                    }
                 }
-                for key in keys {
+                for key in exactAppKeys + secondaryKeys {
                     if isPre {
                         if preMap[key] == nil { preMap[key] = entry }
                     } else {
@@ -607,7 +729,7 @@ final class UpdaterViewModel: ObservableObject {
         guard let url = URL(string: feedUrlString), url.scheme == "https" else { return nil }
         var result: (String, String?, String)?
         let sem = DispatchSemaphore(value: 0)
-        var req = URLRequest(url: url, timeoutInterval: 8)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 9)
         req.setValue("SequoiaGuard/1.0", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { data, _, _ in
             defer { sem.signal() }
@@ -619,8 +741,127 @@ final class UpdaterViewModel: ObservableObject {
                 result = (ver, delegate.bestBuild, dl)
             }
         }.resume()
-        _ = sem.wait(timeout: .now() + 9)
+        _ = sem.wait(timeout: .now() + 10)
         return result
+    }
+
+    private func discoverAppBundles() -> (validPaths: [String], cleanedNotes: [String]) {
+        let fm = FileManager.default
+        let roots = ["/Applications", homePath("Applications")]
+        var validPaths: [String] = []
+        var seenResolved: Set<String> = []
+        var cleanedNotes: [String] = []
+
+        func inspectDir(_ dir: String, depth: Int) {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return }
+            for entry in entries {
+                if entry.hasPrefix(".") { continue }
+                let fullPath = dir + "/" + entry
+                if entry.hasSuffix(".app") {
+                    // Check for dangling symlink (target deleted on disk)
+                    if let attrs = try? fm.attributesOfItem(atPath: fullPath),
+                       (attrs[.type] as? FileAttributeType) == .typeSymbolicLink,
+                       !fm.fileExists(atPath: fullPath) {
+                        try? fm.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)
+                        cleanedNotes.append("Trashed dangling app symlink: \(entry)")
+                        continue
+                    }
+
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue else { continue }
+                    let resolved = URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().path
+                    guard !seenResolved.contains(resolved) else { continue }
+
+                    let plistPath = fullPath + "/Contents/Info.plist"
+                    let contentsDir = fullPath + "/Contents"
+                    if fm.fileExists(atPath: contentsDir) && !fm.fileExists(atPath: plistPath) {
+                        // Partial/broken app stub left after incomplete deletion
+                        try? fm.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)
+                        cleanedNotes.append("Trashed incomplete app stub (no Info.plist): \(entry)")
+                        continue
+                    }
+                    if let plistData = fm.contents(atPath: plistPath),
+                       let info = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] {
+                        let pkgType = (info["CFBundlePackageType"] as? String) ?? "APPL"
+                        let execName = (info["CFBundleExecutable"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if pkgType == "APPL", !execName.isEmpty {
+                            let execPath = fullPath + "/Contents/MacOS/" + execName
+                            if !fm.fileExists(atPath: execPath) {
+                                try? fm.trashItem(at: URL(fileURLWithPath: fullPath), resultingItemURL: nil)
+                                cleanedNotes.append("Trashed missing-binary app stub: \(entry)")
+                                continue
+                            }
+                        }
+                    }
+                    seenResolved.insert(resolved)
+                    validPaths.append(fullPath)
+                } else if depth < 2 {
+                    var isSubDir: ObjCBool = false
+                    if fm.fileExists(atPath: fullPath, isDirectory: &isSubDir), isSubDir.boolValue {
+                        inspectDir(fullPath, depth: depth + 1)
+                    }
+                }
+            }
+        }
+
+        for root in roots {
+            inspectDir(root, depth: 0)
+        }
+        return (validPaths, cleanedNotes)
+    }
+
+    private func cleanupOrphanedCask(token: String) -> Bool {
+        let res = runShell("brew uninstall --cask --force " + shellEscape(token))
+        let fm = FileManager.default
+        for prefix in ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"] {
+            let caskDir = prefix + "/" + token
+            if fm.fileExists(atPath: caskDir) {
+                try? fm.trashItem(at: URL(fileURLWithPath: caskDir), resultingItemURL: nil)
+            }
+        }
+        return res.status == 0
+    }
+
+    func trashApp(_ item: DepItem) {
+        let fm = FileManager.default
+        if let appPath = item.appPath, fm.fileExists(atPath: appPath) {
+            do {
+                try fm.trashItem(at: URL(fileURLWithPath: appPath), resultingItemURL: nil)
+                logOutput += "\n[Trash] Moved \(item.name) (\(appPath)) to Trash.\n"
+                items.removeAll { $0.id == item.id }
+                statusMessage = "Moved \(item.name) to Trash."
+            } catch {
+                let res = replaceAppWithOsascriptTrash(name: item.name, targetAppPath: appPath)
+                statusMessage = res.message
+                if res.ok {
+                    items.removeAll { $0.id == item.id }
+                }
+            }
+        } else if item.manager == "Homebrew Cask" {
+            _ = cleanupOrphanedCask(token: item.name)
+            items.removeAll { $0.id == item.id }
+            statusMessage = "Removed orphaned Homebrew Cask \(item.name)."
+        }
+    }
+
+    private func replaceAppWithOsascriptTrash(name: String, targetAppPath: String) -> (ok: Bool, message: String) {
+        let shellCmd = "rm -rf " + shellEscape(targetAppPath)
+        let escapedForAppleScript = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let appleScript = "do shell script \"" + escapedForAppleScript + "\" with administrator privileges"
+        let osaProc = Process()
+        osaProc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        osaProc.arguments = ["-e", appleScript]
+        do {
+            try osaProc.run()
+            osaProc.waitUntilExit()
+            return osaProc.terminationStatus == 0
+                ? (true, "Deleted \(name) with admin permission.")
+                : (false, "Admin authorization cancelled for removing \(name).")
+        } catch {
+            return (false, "Failed to delete \(name): \(error.localizedDescription)")
+        }
     }
 
     func scanDependencies() {
@@ -631,11 +872,16 @@ final class UpdaterViewModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             var found: [DepItem] = []
+            var cleanupLogs: [String] = []
             let catalogSet = self.fetchVendorCatalog()
 
-            // 1. Scan non-Apple .app bundles directly (no Homebrew required)
+            // 1. Scan non-Apple .app bundles directly (removing dangling symlinks & missing-binary stubs)
             let fm = FileManager.default
-            let searchDirs = ["/Applications", self.homePath("Applications")]
+            let discovery = self.discoverAppBundles()
+            cleanupLogs.append(contentsOf: discovery.cleanedNotes)
+            let validAppPaths = discovery.validPaths
+            let validAppBaseNames = Set(validAppPaths.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() })
+
             var masOutdatedMap: [String: (id: String, latest: String)] = [:]
 
             if self.includeMas {
@@ -657,136 +903,135 @@ final class UpdaterViewModel: ObservableObject {
             let group = DispatchGroup()
             let lock = NSLock()
 
-            for dir in searchDirs {
-                guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-                for entry in entries where entry.hasSuffix(".app") {
-                    let appPath = dir + "/" + entry
-                    let plistPath = appPath + "/Contents/Info.plist"
-                    guard let plistData = fm.contents(atPath: plistPath),
-                          let info = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] else {
-                        continue
+            for appPath in validAppPaths {
+                let entry = URL(fileURLWithPath: appPath).lastPathComponent
+                let plistPath = appPath + "/Contents/Info.plist"
+                guard let plistData = fm.contents(atPath: plistPath),
+                      let info = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] else {
+                    continue
+                }
+                let bundleId = info["CFBundleIdentifier"] as? String ?? ""
+                if bundleId.isEmpty || bundleId.hasPrefix("com.apple.") || bundleId == "com.sequoia.depguard" {
+                    continue
+                }
+                let appName = [self.plistString(info, "CFBundleDisplayName"), self.plistString(info, "CFBundleName")]
+                    .first(where: { !$0.isEmpty }) ?? String(entry.dropLast(4))
+
+                let verInfo = self.extractInstalledVersionInfo(appPath: appPath, info: info)
+                let installedVer = verInfo.version
+                let installedBuild = verInfo.build
+                let plistFeed = self.plistString(info, "SUFeedURL")
+                let feedUrl = plistFeed.isEmpty ? nil : plistFeed
+                let plistHome = self.extractHomepageFromPlist(info)
+                let isMas = fm.fileExists(atPath: appPath + "/Contents/_MASReceipt/receipt")
+
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    var latestVer = installedVer
+                    var latestBuild = installedBuild
+                    var dlUrl: String? = nil
+                    var homeUrl: String? = nil
+                    var sha256Hex: String? = nil
+                    var outdated = false
+                    var managerLabel = "Standalone App"
+                    var masId: String? = nil
+
+                    let nameLower = appName.lowercased()
+                    let wantsPre = nameLower.contains("beta") || nameLower.contains("nightly") || nameLower.contains("canary") || nameLower.contains("insiders") || nameLower.contains("alpha")
+                    let lookupDict = wantsPre ? catalogSet.prerelease : catalogSet.stable
+                    let fallbackDict = wantsPre ? catalogSet.stable : nil
+
+                    let findInDict = { (d: [String: VendorCatalogEntry]) -> VendorCatalogEntry? in
+                        d["app:" + entry.lowercased()]
+                            ?? d["name:" + nameLower]
+                            ?? d["token:" + nameLower.replacingOccurrences(of: " ", with: "-")]
+                            ?? d["norm:" + self.normalizeAppKey(entry)]
+                            ?? d["norm:" + self.normalizeAppKey(appName)]
                     }
-                    let bundleId = info["CFBundleIdentifier"] as? String ?? ""
-                    if bundleId.isEmpty || bundleId.hasPrefix("com.apple.") || bundleId == "com.sequoia.depguard" {
-                        continue
+                    let catalogMatch = findInDict(lookupDict) ?? fallbackDict.flatMap { findInDict($0) }
+                    homeUrl = catalogMatch?.homepage ?? plistHome
+                    if homeUrl == nil, let feed = feedUrl, let u = URL(string: feed), let host = u.host {
+                        homeUrl = "https://" + host
                     }
-                    let appName = [self.plistString(info, "CFBundleDisplayName"), self.plistString(info, "CFBundleName")]
-                        .first(where: { !$0.isEmpty }) ?? String(entry.dropLast(4))
 
-                    let verInfo = self.extractInstalledVersionInfo(appPath: appPath, info: info)
-                    let installedVer = verInfo.version
-                    let installedBuild = verInfo.build
-                    let plistFeed = self.plistString(info, "SUFeedURL")
-                    let feedUrl = plistFeed.isEmpty ? nil : plistFeed
-                    let plistHome = self.extractHomepageFromPlist(info)
-                    let isMas = fm.fileExists(atPath: appPath + "/Contents/_MASReceipt/receipt")
-
-                    group.enter()
-                    DispatchQueue.global(qos: .utility).async {
-                        var latestVer = installedVer
-                        var latestBuild = installedBuild
-                        var dlUrl: String? = nil
-                        var homeUrl: String? = nil
-                        var sha256Hex: String? = nil
-                        var outdated = false
-                        var managerLabel = "Standalone App"
-                        var masId: String? = nil
-
-                        let nameLower = appName.lowercased()
-                        let wantsPre = nameLower.contains("beta") || nameLower.contains("nightly") || nameLower.contains("canary") || nameLower.contains("insiders") || nameLower.contains("alpha")
-                        let lookupDict = wantsPre ? catalogSet.prerelease : catalogSet.stable
-                        let fallbackDict = wantsPre ? catalogSet.stable : nil
-
-                        let findInDict = { (d: [String: VendorCatalogEntry]) -> VendorCatalogEntry? in
-                            d[entry.lowercased()]
-                                ?? d["name:" + nameLower]
-                                ?? d["token:" + nameLower.replacingOccurrences(of: " ", with: "-")]
-                                ?? d["norm:" + self.normalizeAppKey(entry)]
-                                ?? d["norm:" + self.normalizeAppKey(appName)]
+                    if let feed = feedUrl, feed.hasPrefix("https://") {
+                        managerLabel = "Sparkle Appcast"
+                        if let sparkle = self.checkSparkleFeed(feed) {
+                            latestVer = sparkle.version
+                            latestBuild = sparkle.build
+                            dlUrl = sparkle.downloadUrl
+                            outdated = DepItemCompare.isNewer(
+                                latest: sparkle.version,
+                                latestBuild: sparkle.build,
+                                thanInstalled: installedVer,
+                                installedBuild: installedBuild,
+                                sourceIsCask: false
+                            )
                         }
-                        let catalogMatch = findInDict(lookupDict) ?? fallbackDict.flatMap { findInDict($0) }
-                        homeUrl = catalogMatch?.homepage ?? plistHome
-                        if homeUrl == nil, let feed = feedUrl, let u = URL(string: feed), let host = u.host {
-                            homeUrl = "https://" + host
+                    } else if isMas {
+                        managerLabel = "Mac App Store"
+                        if let masInfo = masOutdatedMap[nameLower] {
+                            latestVer = masInfo.latest
+                            masId = masInfo.id
+                            outdated = true
                         }
+                    } else if let cat = catalogMatch {
+                        managerLabel = "Vendor Website"
+                        if !DepItemCompare.isPlaceholder(cat.version) {
+                            latestVer = cat.version
+                            latestBuild = cat.build
+                            dlUrl = cat.downloadUrl
+                            sha256Hex = cat.sha256
+                            outdated = DepItemCompare.isNewer(
+                                latest: cat.version,
+                                latestBuild: cat.build,
+                                thanInstalled: installedVer,
+                                installedBuild: installedBuild,
+                                sourceIsCask: true
+                            )
+                        } else if let dl = cat.downloadUrl {
+                            dlUrl = dl
+                        }
+                    } else {
+                        managerLabel = "Built-in / Vendor Updater"
+                    }
 
-                        if let feed = feedUrl, feed.hasPrefix("https://") {
-                            managerLabel = "Sparkle Appcast"
-                            if let sparkle = self.checkSparkleFeed(feed) {
-                                latestVer = sparkle.version
-                                latestBuild = sparkle.build
-                                dlUrl = sparkle.downloadUrl
-                                outdated = DepItemCompare.isNewer(
-                                    latest: sparkle.version,
-                                    latestBuild: sparkle.build,
-                                    thanInstalled: installedVer,
-                                    installedBuild: installedBuild
-                                )
-                            }
-                        } else if isMas {
-                            managerLabel = "Mac App Store"
-                            if let masInfo = masOutdatedMap[nameLower] {
-                                latestVer = masInfo.latest
-                                masId = masInfo.id
-                                outdated = true
-                            }
-                        } else if let cat = catalogMatch {
-                            managerLabel = "Vendor Website"
-                            if !DepItemCompare.isPlaceholder(cat.version) {
-                                latestVer = cat.version
-                                latestBuild = cat.build
-                                dlUrl = cat.downloadUrl
-                                sha256Hex = cat.sha256
-                                outdated = DepItemCompare.isNewer(
-                                    latest: cat.version,
-                                    latestBuild: cat.build,
-                                    thanInstalled: installedVer,
-                                    installedBuild: installedBuild
-                                )
-                            } else if let dl = cat.downloadUrl {
-                                dlUrl = dl
-                            }
+                    if homeUrl == nil {
+                        if let dl = dlUrl {
+                            homeUrl = dl
                         } else {
-                            managerLabel = "Built-in / Vendor Updater"
+                            let encoded = appName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? appName
+                            homeUrl = "https://www.google.com/search?q=" + encoded + "+macOS+official+website"
                         }
-
-                        if homeUrl == nil {
-                            if let dl = dlUrl {
-                                homeUrl = dl
-                            } else {
-                                let encoded = appName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? appName
-                                homeUrl = "https://www.google.com/search?q=" + encoded + "+macOS+official+website"
-                            }
-                        }
-
-                        let pinnedSet = self.loadPinnedSet()
-                        let item = DepItem(
-                            id: "app:\(bundleId):\(appPath)",
-                            name: appName,
-                            manager: managerLabel,
-                            installedVersion: installedVer,
-                            installedBuild: installedBuild,
-                            latestVersion: latestVer,
-                            latestBuild: latestBuild,
-                            isOutdated: outdated,
-                            isPinned: pinnedSet.contains(nameLower),
-                            appPath: appPath,
-                            feedUrl: feedUrl,
-                            downloadUrl: dlUrl,
-                            homepageUrl: homeUrl,
-                            expectedSha256: sha256Hex,
-                            masId: masId
-                        )
-                        lock.lock()
-                        found.append(item)
-                        lock.unlock()
-                        group.leave()
                     }
+
+                    let pinnedSet = self.loadPinnedSet()
+                    let item = DepItem(
+                        id: "app:\(bundleId):\(appPath)",
+                        name: appName,
+                        manager: managerLabel,
+                        installedVersion: installedVer,
+                        installedBuild: installedBuild,
+                        latestVersion: latestVer,
+                        latestBuild: latestBuild,
+                        isOutdated: outdated,
+                        isPinned: pinnedSet.contains(nameLower),
+                        appPath: appPath,
+                        feedUrl: feedUrl,
+                        downloadUrl: dlUrl,
+                        homepageUrl: homeUrl,
+                        expectedSha256: sha256Hex,
+                        masId: masId
+                    )
+                    lock.lock()
+                    found.append(item)
+                    lock.unlock()
+                    group.leave()
                 }
             }
             group.wait()
 
-            // 2. Optional Homebrew scan only if enabled in policy
+            // 2. Optional Homebrew scan (cleans orphaned Casks whose .app was deleted from disk & avoids duplicating already-scanned .app bundles)
             if self.includeHomebrew {
                 let brewRes = self.runShell("command -v brew >/dev/null 2>&1 && brew info --json=v2 --installed || true")
                 if let data = brewRes.stdout.data(using: .utf8),
@@ -812,7 +1057,7 @@ final class UpdaterViewModel: ObservableObject {
                                 appPath: nil,
                                 feedUrl: nil,
                                 downloadUrl: nil,
-                                homepageUrl: nil,
+                                homepageUrl: f["homepage"] as? String,
                                 expectedSha256: nil,
                                 masId: nil
                             ))
@@ -821,6 +1066,28 @@ final class UpdaterViewModel: ObservableObject {
                     if let casks = json["casks"] as? [[String: Any]] {
                         for c in casks {
                             guard let token = c["token"] as? String else { continue }
+                            var caskAppBases: [String] = []
+                            if let artifacts = c["artifacts"] as? [[String: Any]] {
+                                for art in artifacts {
+                                    if let apps = art["app"] as? [Any] {
+                                        for case let appFile as String in apps {
+                                            caskAppBases.append(URL(fileURLWithPath: appFile).lastPathComponent.lowercased())
+                                        }
+                                    }
+                                }
+                            }
+                            if !caskAppBases.isEmpty {
+                                let anyPresentOnDisk = caskAppBases.contains { validAppBaseNames.contains($0) }
+                                if !anyPresentOnDisk {
+                                    // Missing .app was deleted by user — purge stale Caskroom files from hard drive & exclude from list
+                                    _ = self.cleanupOrphanedCask(token: token)
+                                    cleanupLogs.append("Removed orphaned Homebrew Cask '\(token)' from hard drive (deleted app: \(caskAppBases.joined(separator: ", ")))")
+                                    continue
+                                }
+                                // Skip duplicate Homebrew Cask row since live .app bundle was already scanned directly from disk in Step 1
+                                continue
+                            }
+
                             let installed = c["installed"] as? String ?? "installed"
                             let latest = (c["version"] as? String)?.components(separatedBy: ",").first ?? installed
                             let outdated = c["outdated"] as? Bool ?? false
@@ -837,7 +1104,7 @@ final class UpdaterViewModel: ObservableObject {
                                 appPath: nil,
                                 feedUrl: nil,
                                 downloadUrl: nil,
-                                homepageUrl: nil,
+                                homepageUrl: c["homepage"] as? String,
                                 expectedSha256: nil,
                                 masId: nil
                             ))
@@ -856,8 +1123,13 @@ final class UpdaterViewModel: ObservableObject {
             DispatchQueue.main.async {
                 self.items = found
                 self.isScanning = false
+                if !cleanupLogs.isEmpty {
+                    self.logOutput += "\n[Cleanup]\n" + cleanupLogs.map { "• " + $0 }.joined(separator: "\n") + "\n"
+                }
                 if found.isEmpty {
                     self.statusMessage = "No non-Apple apps found in /Applications."
+                } else if !cleanupLogs.isEmpty {
+                    self.statusMessage = "\(found.count) apps scanned · Cleaned \(cleanupLogs.count) missing app leftover(s)."
                 } else if outdatedTotal == 0 {
                     self.statusMessage = "\(found.count) non-Apple apps scanned — all verified feeds up to date."
                 } else {
@@ -917,7 +1189,8 @@ final class UpdaterViewModel: ObservableObject {
                 latest: entry.latestVersion,
                 latestBuild: entry.latestBuild,
                 thanInstalled: installed,
-                installedBuild: installedBld
+                installedBuild: installedBld,
+                sourceIsCask: entry.manager == "Vendor Website"
             )
             return DepItem(
                 id: entry.id,
@@ -1184,7 +1457,7 @@ final class UpdaterViewModel: ObservableObject {
 
     func currentSelfUpdateRepo() -> String {
         let saved = UserDefaults.standard.string(forKey: selfRepoStorageKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return saved.isEmpty ? "ranx-xerox/SequoiaUpdate" : saved
+        return saved.isEmpty ? "ranx-xerox/SequoiaGuard" : saved
     }
 
     func setSelfUpdateRepo(_ repo: String) {
@@ -1846,7 +2119,10 @@ struct DashboardView: View {
                                         Text("\(item.installedVersion) · Pinned")
                                             .foregroundStyle(.orange)
                                     } else if item.isOutdated {
-                                        Text("\(item.installedVersion) -> \(item.latestVersion)")
+                                        let sameCore = DepItemCompare.compare(item.installedVersion, item.latestVersion) == 0
+                                        let leftLabel = sameCore && item.installedBuild != nil ? "\(item.installedVersion) (\(item.installedBuild!))" : item.installedVersion
+                                        let rightLabel = sameCore && item.latestBuild != nil ? "\(item.latestVersion) (\(item.latestBuild!))" : item.latestVersion
+                                        Text("\(leftLabel) -> \(rightLabel)")
                                             .foregroundStyle(vm.isNightMode ? Color(red: 0.52, green: 0.78, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78))
                                     } else if item.installedVersion == "Unknown" && item.latestVersion != "Unknown" {
                                         Text("Unknown -> \(item.latestVersion)")
@@ -1890,6 +2166,23 @@ struct DashboardView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .background(index % 2 == 0 ? bodyBg : rowEvenBg)
+                            .contextMenu {
+                                if item.appPath != nil || item.manager == "Homebrew Cask" {
+                                    Button("Move \(item.name) to Trash") {
+                                        let confirm = NSAlert()
+                                        confirm.alertStyle = .warning
+                                        confirm.messageText = "Move \(item.name) to Trash?"
+                                        confirm.informativeText = item.appPath != nil
+                                            ? "This deletes \(item.appPath!) to Trash and removes it from SequoiaGuard."
+                                            : "This removes orphaned Homebrew Cask '\(item.name)' from your hard drive."
+                                        confirm.addButton(withTitle: "Move to Trash")
+                                        confirm.addButton(withTitle: "Cancel")
+                                        if confirm.runModal() == .alertFirstButtonReturn {
+                                            vm.trashApp(item)
+                                        }
+                                    }
+                                }
+                            }
 
                             Rectangle()
                                 .fill(dividerColor.opacity(0.65))
@@ -3068,6 +3361,8 @@ cat <<'EOF_PLIST' > "$APP_DIR/Contents/Resources/$BUNDLE_ID.plist"
 
     <key>StartCalendarInterval</key>
     <dict>
+      <key>Weekday</key>
+      <integer>0</integer>
       <key>Hour</key>
       <integer>3</integer>
       <key>Minute</key>
