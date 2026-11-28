@@ -25,11 +25,16 @@ on:
 jobs:
   build-universal-pkg:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
 
       - name: Build Universal .app and .pkg (arm64 + x86_64)
+        env:
+          SEQUOIA_BUILD_VERSION: 1.0.${{ github.run_number }}
+          SEQUOIA_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           chmod +x ./build-sequoiaguard-universal.command
           zsh ./build-sequoiaguard-universal.command
@@ -51,3 +56,15 @@ jobs:
             dist-artifacts/SequoiaGuard-Universal.pkg
             dist-artifacts/SequoiaGuard-Universal-App.zip
           retention-days: 30
+
+      - name: Publish Private GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: v1.0.${{ github.run_number }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist-artifacts/SequoiaGuard-Universal-App.zip dist-artifacts/SequoiaGuard-Universal.pkg --clobber
+          else
+            gh release create "$RELEASE_TAG" dist-artifacts/SequoiaGuard-Universal-App.zip dist-artifacts/SequoiaGuard-Universal.pkg --target "$TARGET_SHA" --title "SequoiaGuard $RELEASE_TAG" --notes "Universal (arm64 + x86_64) macOS Sequoia build #${{ github.run_number }}."
+          fi
