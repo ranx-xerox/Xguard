@@ -1254,13 +1254,14 @@ final class UpdaterViewModel: ObservableObject {
         method: String = "GET",
         body: Data? = nil,
         headers: [String: String] = [:],
-        timeout: TimeInterval = 10
-    ) -> (status: Int, data: Data?) {
-        guard let url = URL(string: urlString), url.scheme == "https" else { return (0, nil) }
+        timeout: TimeInterval = 12
+    ) -> (status: Int, data: Data?, error: String?) {
+        guard let url = URL(string: urlString), url.scheme == "https" else { return (0, nil, "Invalid URL") }
         var status = 0
         var outData: Data? = nil
+        var outError: String? = nil
         let sem = DispatchSemaphore(value: 0)
-        var req = URLRequest(url: url, timeoutInterval: timeout)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("SequoiaGuard/1.0", forHTTPHeaderField: "User-Agent")
         for (field, val) in headers {
@@ -1272,13 +1273,17 @@ final class UpdaterViewModel: ObservableObject {
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             }
         }
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
+        URLSession.shared.dataTask(with: req) { data, resp, err in
             defer { sem.signal() }
             status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             outData = data
+            outError = err?.localizedDescription
         }.resume()
-        _ = sem.wait(timeout: .now() + timeout + 1)
-        return (status, outData)
+        let waited = sem.wait(timeout: .now() + timeout + 1)
+        if waited == .timedOut && status == 0 && outError == nil {
+            outError = "Request timed out"
+        }
+        return (status, outData, outError)
     }
 
     private func downloadReleaseArchive(urlString: String, to destinationPath: String, authToken: String?) -> (ok: Bool, error: String) {
@@ -1519,7 +1524,7 @@ final class UpdaterViewModel: ObservableObject {
             if let tok = ghToken {
                 ghHeaders["Authorization"] = "Bearer " + tok
             }
-            let gh = self.fetchJSONSync(urlString: "https://api.github.com/repos/\(repo)/releases/latest", headers: ghHeaders, timeout: 10)
+            let gh = self.fetchJSONSync(urlString: "https://api.github.com/repos/\(repo)/releases/latest", headers: ghHeaders, timeout: 15)
             var foundReleaseVer: String? = nil
             var foundReleaseDownloadUrl: String? = nil
             var usePrivateAssetAuth = false
@@ -1553,6 +1558,8 @@ final class UpdaterViewModel: ObservableObject {
                 } else {
                     ghStatusNote = "• SequoiaGuard Release (\(repo)): v\(currentAppVer) is up to date (latest v\(cleanTag))"
                 }
+            } else if gh.status == 0 {
+                ghStatusNote = "• SequoiaGuard Release (\(repo)): Network check failed (\(gh.error ?? "no response"))"
             } else if gh.status == 401 || gh.status == 403 {
                 needsTokenSetup = true
                 ghStatusNote = "• SequoiaGuard Release (\(repo)): Private GitHub token rejected or expired (HTTP \(gh.status))"
@@ -1561,7 +1568,8 @@ final class UpdaterViewModel: ObservableObject {
                 ghStatusNote = "• SequoiaGuard Release (\(repo)): Private repo — add a Read-only Keychain token to enable 1-click self-updates"
             } else {
                 needsTokenSetup = true
-                ghStatusNote = "• SequoiaGuard Release (\(repo)): No GitHub Release found yet (run build-macos-pkg.yml or verify token 'Contents: Read-only' scope)"
+                let apiMsg = (gh.data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["message"] as? String) ?? "Not Found"
+                ghStatusNote = "• SequoiaGuard Release (\(repo)): HTTP \(gh.status) (\(apiMsg)) — ensure token permissions are saved ('Update' clicked) with Contents: Read-only"
             }
             report.append(ghStatusNote)
 
