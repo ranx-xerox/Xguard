@@ -48,6 +48,7 @@ struct DepItem: Identifiable, Hashable {
     let homepageUrl: String?
     let expectedSha256: String?
     let masId: String?
+    let brokenReason: String?
 }
 
 struct VendorCatalogEntry {
@@ -633,7 +634,8 @@ final class UpdaterViewModel: ObservableObject {
                 downloadUrl: entry.downloadUrl,
                 homepageUrl: entry.homepageUrl,
                 expectedSha256: entry.expectedSha256,
-                masId: entry.masId
+                masId: entry.masId,
+                brokenReason: entry.brokenReason
             )
         }
     }
@@ -932,10 +934,36 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
-    private func discoverAppBundles() -> (validPaths: [String], cleanedNotes: [String]) {
+    private func hasMissingAppResources(appPath: String, info: [String: Any]) -> Bool {
+        let fm = FileManager.default
+        let resDir = appPath + "/Contents/Resources"
+        let iconFile = plistString(info, "CFBundleIconFile")
+        let iconName = plistString(info, "CFBundleIconName")
+        let expectsIcon = !iconFile.isEmpty || !iconName.isEmpty
+        guard expectsIcon else { return false }
+
+        let resEntries = (try? fm.contentsOfDirectory(atPath: resDir)) ?? []
+        let hasAssetsCar = fm.fileExists(atPath: resDir + "/Assets.car")
+        let hasAnyIcns = resEntries.contains { $0.lowercased().hasSuffix(".icns") }
+        if !hasAssetsCar && !hasAnyIcns {
+            let sigDir = appPath + "/Contents/_CodeSignature"
+            if fm.fileExists(atPath: sigDir) {
+                let cs = runShell("codesign --verify " + shellEscape(appPath) + " >/dev/null 2>&1")
+                if cs.status != 0 {
+                    return true
+                }
+            }
+            return resEntries.isEmpty
+        }
+        return false
+    }
+
+    private func discoverAppBundles() -> (validPaths: [String], lockedBroken: [String: String], cleanedNotes: [String]) {
         let fm = FileManager.default
         let roots = ["/Applications", homePath("Applications")]
+        let skipSubdirs: Set<String> = ["Trash", ".Trash", "Backups", "Previous Systems"]
         var validPaths: [String] = []
+        var lockedBroken: [String: String] = [:]
         var seenResolved: Set<String> = []
         var cleanedNotes: [String] = []
 
@@ -946,7 +974,8 @@ final class UpdaterViewModel: ObservableObject {
                 cleanedNotes.append("Trashed \(reason): \(URL(fileURLWithPath: path).lastPathComponent)")
             } catch {
                 unregisterFromLaunchServices(path)
-                cleanedNotes.append("Removed ghost \(reason) from list (needs Privacy & Security → App Management to delete from disk): \(URL(fileURLWithPath: path).lastPathComponent)")
+                lockedBroken[path] = "\(reason) — protected on disk; click Clean Up"
+                cleanedNotes.append("Found locked \(reason) at \(path) (click Clean Up to remove with admin permission)")
             }
         }
 
@@ -983,25 +1012,44 @@ final class UpdaterViewModel: ObservableObject {
                         handleGhostStub(path: fullPath, reason: "incomplete app stub (missing Info.plist)")
                         continue
                     }
-                    if let plistData = fm.contents(atPath: plistPath) {
-                        if let info = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] {
-                            let pkgType = (info["CFBundlePackageType"] as? String) ?? "APPL"
-                            let execName = (info["CFBundleExecutable"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            if pkgType == "APPL", !execName.isEmpty {
-                                let execPath = fullPath + "/Contents/MacOS/" + execName
-                                if !fm.fileExists(atPath: execPath) {
-                                    handleGhostStub(path: fullPath, reason: "missing-binary app stub")
-                                    continue
-                                }
+                    if let info = readRawPlistDict(atPath: plistPath) {
+                        let pkgType = (info["CFBundlePackageType"] as? String) ?? "APPL"
+                        let execName = (info["CFBundleExecutable"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if pkgType == "APPL" {
+                            if execName.isEmpty {
+                                handleGhostStub(path: fullPath, reason: "missing CFBundleExecutable")
+                                continue
                             }
-                        } else {
-                            handleGhostStub(path: fullPath, reason: "corrupt Info.plist stub")
-                            continue
+                            let execPath = fullPath + "/Contents/MacOS/" + execName
+                            if !fm.fileExists(atPath: execPath) {
+                                handleGhostStub(path: fullPath, reason: "missing-binary app stub")
+                                continue
+                            }
+                            if !fm.isExecutableFile(atPath: execPath) {
+                                handleGhostStub(path: fullPath, reason: "non-executable stub binary")
+                                continue
+                            }
+                            let resolvedExec = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().path
+                            if let execAttrs = try? fm.attributesOfItem(atPath: resolvedExec),
+                               let execSize = execAttrs[.size] as? NSNumber,
+                               execSize.int64Value < 100 {
+                                handleGhostStub(path: fullPath, reason: "empty executable stub")
+                                continue
+                            }
+                            if hasMissingAppResources(appPath: fullPath, info: info) {
+                                seenResolved.insert(resolved)
+                                lockedBroken[fullPath] = "partial uninstall leftover (missing app resources/icons)"
+                                validPaths.append(fullPath)
+                                continue
+                            }
                         }
+                    } else if fm.fileExists(atPath: plistPath) {
+                        handleGhostStub(path: fullPath, reason: "corrupt Info.plist stub")
+                        continue
                     }
                     seenResolved.insert(resolved)
                     validPaths.append(fullPath)
-                } else if depth < 2 {
+                } else if depth < 2 && !skipSubdirs.contains(entry) {
                     var isSubDir: ObjCBool = false
                     if fm.fileExists(atPath: fullPath, isDirectory: &isSubDir), isSubDir.boolValue {
                         inspectDir(fullPath, depth: depth + 1)
@@ -1013,7 +1061,10 @@ final class UpdaterViewModel: ObservableObject {
         for root in roots {
             inspectDir(root, depth: 0)
         }
-        return (validPaths, cleanedNotes)
+        for lockedPath in lockedBroken.keys where !validPaths.contains(lockedPath) {
+            validPaths.append(lockedPath)
+        }
+        return (validPaths, lockedBroken, cleanedNotes)
     }
 
     private func cleanupOrphanedCask(token: String) -> Bool {
@@ -1028,22 +1079,52 @@ final class UpdaterViewModel: ObservableObject {
         return res.status == 0
     }
 
+    func revealInFinder(_ item: DepItem) {
+        guard let appPath = item.appPath else { return }
+        let url = URL(fileURLWithPath: appPath)
+        if FileManager.default.fileExists(atPath: appPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
+        }
+    }
+
     func trashApp(_ item: DepItem) {
         let fm = FileManager.default
+        var removedFromDisk = false
         if let appPath = item.appPath, fm.fileExists(atPath: appPath) {
             do {
                 try fm.trashItem(at: URL(fileURLWithPath: appPath), resultingItemURL: nil)
                 unregisterFromLaunchServices(appPath)
                 logOutput += "\n[Trash] Moved \(item.name) (\(appPath)) to Trash.\n"
-                items.removeAll { $0.id == item.id }
+                removedFromDisk = true
                 statusMessage = "Moved \(item.name) to Trash."
             } catch {
                 let res = replaceAppWithOsascriptTrash(name: item.name, targetAppPath: appPath)
                 statusMessage = res.message
                 if res.ok {
                     unregisterFromLaunchServices(appPath)
-                    items.removeAll { $0.id == item.id }
+                    removedFromDisk = true
                 }
+            }
+            if removedFromDisk && includeHomebrew, let appBase = Optional(URL(fileURLWithPath: appPath).lastPathComponent.lowercased()) {
+                let brewCheck = runShell("command -v brew >/dev/null 2>&1 && brew info --json=v2 --installed || true")
+                if let data = brewCheck.stdout.data(using: .utf8),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let casks = json["casks"] as? [[String: Any]] {
+                    for c in casks {
+                        guard let token = c["token"] as? String,
+                              let artifacts = c["artifacts"] as? [[String: Any]] else { continue }
+                        let targets = artifacts.flatMap { extractCaskArtifactTargets($0) }
+                            .map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() }
+                        if targets.contains(appBase) {
+                            _ = cleanupOrphanedCask(token: token)
+                        }
+                    }
+                }
+            }
+            if removedFromDisk {
+                items.removeAll { $0.id == item.id }
             }
         } else if item.manager == "Homebrew Cask" {
             _ = cleanupOrphanedCask(token: item.name)
@@ -1096,7 +1177,8 @@ final class UpdaterViewModel: ObservableObject {
             let discovery = self.discoverAppBundles()
             cleanupLogs.append(contentsOf: discovery.cleanedNotes)
             let validAppPaths = discovery.validPaths
-            let validAppBaseNames = Set(validAppPaths.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() })
+            let lockedBrokenMap = discovery.lockedBroken
+            let validAppBaseNames = Set(validAppPaths.filter { lockedBrokenMap[$0] == nil }.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() })
 
             // 2. Pre-inspect Homebrew receipts so we can both cross-check installed app versions and purge orphaned casks immediately
             var brewFormulae: [[String: Any]] = []
@@ -1151,16 +1233,42 @@ final class UpdaterViewModel: ObservableObject {
             for appPath in validAppPaths {
                 guard fm.fileExists(atPath: appPath) else { continue }
                 let entry = URL(fileURLWithPath: appPath).lastPathComponent
+                let brokenIssue = lockedBrokenMap[appPath]
                 let plistPath = appPath + "/Contents/Info.plist"
-                guard let info = self.readRawPlistDict(atPath: plistPath) else {
+                let info = self.readRawPlistDict(atPath: plistPath)
+                if info == nil && brokenIssue == nil {
                     continue
                 }
-                let bundleId = info["CFBundleIdentifier"] as? String ?? ""
+                let bundleId = (info?["CFBundleIdentifier"] as? String) ?? entry.lowercased()
                 if bundleId.isEmpty || bundleId.hasPrefix("com.apple.") || bundleId == "com.sequoia.depguard" {
                     continue
                 }
-                let appName = [self.plistString(info, "CFBundleDisplayName"), self.plistString(info, "CFBundleName")]
-                    .first(where: { !$0.isEmpty }) ?? String(entry.dropLast(4))
+                let appName = info.flatMap { dict in
+                    [self.plistString(dict, "CFBundleDisplayName"), self.plistString(dict, "CFBundleName")].first(where: { !$0.isEmpty })
+                } ?? String(entry.dropLast(4))
+
+                if let brokenIssue = brokenIssue {
+                    found.append(DepItem(
+                        id: "ghost:\(bundleId):\(appPath)",
+                        name: appName,
+                        manager: "Broken / Ghost Leftover",
+                        installedVersion: "Stub",
+                        installedBuild: nil,
+                        latestVersion: "Stub",
+                        latestBuild: nil,
+                        isOutdated: false,
+                        isPinned: false,
+                        appPath: appPath,
+                        feedUrl: nil,
+                        downloadUrl: nil,
+                        homepageUrl: nil,
+                        expectedSha256: nil,
+                        masId: nil,
+                        brokenReason: brokenIssue
+                    ))
+                    continue
+                }
+                guard let info = info else { continue }
 
                 let brewHint = brewInstalledByAppBase[entry.lowercased()]
                 let verInfo = self.extractInstalledVersionInfo(appPath: appPath, info: info, brewInstalledHint: brewHint)
@@ -1288,7 +1396,8 @@ final class UpdaterViewModel: ObservableObject {
                         downloadUrl: dlUrl,
                         homepageUrl: homeUrl,
                         expectedSha256: sha256Hex,
-                        masId: masId
+                        masId: masId,
+                        brokenReason: nil
                     )
                     lock.lock()
                     found.append(item)
@@ -1321,7 +1430,8 @@ final class UpdaterViewModel: ObservableObject {
                     downloadUrl: nil,
                     homepageUrl: f["homepage"] as? String,
                     expectedSha256: nil,
-                    masId: nil
+                    masId: nil,
+                    brokenReason: nil
                 ))
             }
 
@@ -1367,11 +1477,15 @@ final class UpdaterViewModel: ObservableObject {
                     downloadUrl: nil,
                     homepageUrl: c["homepage"] as? String,
                     expectedSha256: nil,
-                    masId: nil
+                    masId: nil,
+                    brokenReason: nil
                 ))
             }
 
             found.sort {
+                let b0 = $0.brokenReason != nil
+                let b1 = $1.brokenReason != nil
+                if b0 != b1 { return b0 && !b1 }
                 if $0.isOutdated != $1.isOutdated { return $0.isOutdated && !$1.isOutdated }
                 return $0.name.lowercased() < $1.name.lowercased()
             }
@@ -1469,7 +1583,8 @@ final class UpdaterViewModel: ObservableObject {
                 downloadUrl: entry.downloadUrl,
                 homepageUrl: entry.homepageUrl,
                 expectedSha256: entry.expectedSha256,
-                masId: entry.masId
+                masId: entry.masId,
+                brokenReason: entry.brokenReason
             )
         }
     }
@@ -2286,6 +2401,14 @@ struct DashboardView: View {
             : Color(red: 0.82, green: 0.84, blue: 0.87)
     }
 
+    private func rowSubtitle(_ item: DepItem) -> String {
+        let displayPath = item.appPath.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+        if let broken = item.brokenReason {
+            return displayPath != nil ? "\(broken) · \(displayPath!)" : broken
+        }
+        return displayPath != nil ? "\(item.manager) · \(displayPath!)" : item.manager
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -2376,14 +2499,19 @@ struct DashboardView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.name)
                                         .font(.headline)
-                                    Text(item.manager)
+                                    Text(rowSubtitle(item))
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(item.brokenReason != nil ? .red : .secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
                                 Spacer()
 
                                 Group {
-                                    if item.isPinned {
+                                    if item.brokenReason != nil {
+                                        Text("Ghost Leftover")
+                                            .foregroundStyle(.red)
+                                    } else if item.isPinned {
                                         Text("\(item.installedVersion) · Pinned")
                                             .foregroundStyle(.orange)
                                     } else if item.isOutdated {
@@ -2403,19 +2531,29 @@ struct DashboardView: View {
                                 .font(.system(.caption, design: .monospaced))
                                 .lineLimit(1)
 
-                                Button(item.isPinned ? "Unpin" : "Skip") {
-                                    vm.togglePin(item)
+                                if item.brokenReason != nil {
+                                    Button("Clean Up") {
+                                        vm.trashApp(item)
+                                    }
+                                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                                    .help("Delete leftover stub \(item.appPath ?? item.name) from hard drive")
+                                } else {
+                                    Button(item.isPinned ? "Unpin" : "Skip") {
+                                        vm.togglePin(item)
+                                    }
+                                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
                                 }
-                                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
                                 Button(vm.updatingId == item.id ? "Updating..." : "Update") {
                                     vm.updateSingle(item)
                                 }
                                 .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-                                .disabled(vm.isUpdating || !vm.canAutoUpdate(item))
-                                .help(vm.canAutoUpdate(item)
-                                    ? "Update \(item.name) directly via osascript / automated installer"
-                                    : (item.isPinned ? "Pinned — click Unpin to enable updates" : "No automated update package ready — use Official Website or Open"))
+                                .disabled(vm.isUpdating || item.brokenReason != nil || !vm.canAutoUpdate(item))
+                                .help(item.brokenReason != nil
+                                    ? "Ghost leftover — click Clean Up to remove"
+                                    : (vm.canAutoUpdate(item)
+                                        ? "Update \(item.name) directly via osascript / automated installer"
+                                        : (item.isPinned ? "Pinned — click Unpin to enable updates" : "No automated update package ready — use Official Website or Open")))
 
                                 Button("Official Website") {
                                     vm.openWebsite(item)
@@ -2428,20 +2566,25 @@ struct DashboardView: View {
                                     vm.openApp(item)
                                 }
                                 .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-                                .disabled(item.appPath == nil)
+                                .disabled(item.appPath == nil || item.brokenReason != nil)
                                 .help(item.appPath != nil ? "Open \(item.name) directly" : "CLI package without a .app bundle")
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .background(index % 2 == 0 ? bodyBg : rowEvenBg)
                             .contextMenu {
+                                if item.appPath != nil {
+                                    Button("Reveal in Finder") {
+                                        vm.revealInFinder(item)
+                                    }
+                                }
                                 if item.appPath != nil || item.manager == "Homebrew Cask" {
                                     Button("Move \(item.name) to Trash") {
                                         let confirm = NSAlert()
                                         confirm.alertStyle = .warning
                                         confirm.messageText = "Move \(item.name) to Trash?"
                                         confirm.informativeText = item.appPath != nil
-                                            ? "This deletes \(item.appPath!) to Trash and removes it from SequoiaGuard."
+                                            ? "This deletes \(item.appPath!) to Trash (using admin permission if protected) and removes it from SequoiaGuard."
                                             : "This removes orphaned Homebrew Cask '\(item.name)' from your hard drive."
                                         confirm.addButton(withTitle: "Move to Trash")
                                         confirm.addButton(withTitle: "Cancel")
