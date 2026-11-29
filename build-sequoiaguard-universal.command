@@ -49,6 +49,7 @@ struct DepItem: Identifiable, Hashable {
     let expectedSha256: String?
     let masId: String?
     let brokenReason: String?
+    let archLabel: String?
 }
 
 struct VendorCatalogEntry {
@@ -59,14 +60,18 @@ struct VendorCatalogEntry {
     let downloadUrl: String?
     let homepage: String?
     let sha256: String?
+    let supportsIntel: Bool
+    let supportsArm: Bool
 }
 
 final class SparkleParserDelegate: NSObject, XMLParserDelegate {
     var bestVersion: String?
     var bestBuild: String?
     var bestUrl: String?
+    private var bestScore: Int = -1
     private let currentOSVersion: String
     private let allowPrerelease: Bool
+    private let requireArm64IfAvailable: Bool
     private var currentElement = ""
     private var currentTextBuffer = ""
     private var currentItemShortVersion: String?
@@ -84,14 +89,25 @@ final class SparkleParserDelegate: NSObject, XMLParserDelegate {
     private let isArm64Host = false
     #endif
 
-    init(currentOSVersion: String, allowPrerelease: Bool = false) {
+    init(currentOSVersion: String, allowPrerelease: Bool = false, requireArm64IfAvailable: Bool = false) {
         self.currentOSVersion = currentOSVersion
         self.allowPrerelease = allowPrerelease
+        self.requireArm64IfAvailable = requireArm64IfAvailable
+    }
+
+    static func classifyArchKeywords(url: String, archAttr: String = "") -> (hasArm: Bool, hasIntel: Bool, hasUniversal: Bool) {
+        let lowerUrl = url.lowercased()
+        let lowerArch = archAttr.lowercased()
+        let combined = lowerArch + " " + lowerUrl
+        let hasUniversal = combined.contains("universal") || lowerArch.contains("all")
+        let hasArm = combined.range(of: "(?:arm64|aarch64|apple[-_]?silicon|applesilicon|[-_/]arm(?:[._/]|$)|[-_]m[1-4](?:[._/]|$))", options: .regularExpression) != nil
+        let hasIntel = combined.range(of: "(?:x86_64|x64|amd64|[-_/]intel(?:[._/]|$))", options: .regularExpression) != nil
+            || lowerArch.contains("intel")
+        return (hasArm, hasIntel, hasUniversal)
     }
 
     private func enclosureScore(url: String, archAttr: String) -> Int {
         let lower = url.lowercased()
-        let arch = archAttr.lowercased()
         if lower.contains(".delta") || lower.contains("delta.") { return -10 }
         if !allowPrerelease && (
             lower.contains("-beta") || lower.contains("_beta") ||
@@ -102,20 +118,26 @@ final class SparkleParserDelegate: NSObject, XMLParserDelegate {
         ) {
             return -10
         }
-        var score = 1
-        if !arch.isEmpty {
-            if isArm64Host && (arch.contains("arm64") || arch.contains("aarch64") || arch.contains("universal")) { score += 5 }
-            else if !isArm64Host && (arch.contains("x86_64") || arch.contains("x64") || arch.contains("intel") || arch.contains("universal")) { score += 5 }
-            else if isArm64Host && (arch == "x86_64" || arch == "x64" || arch == "intel") { return -5 }
-            else if !isArm64Host && (arch == "arm64" || arch == "aarch64") { return -5 }
+        let tags = Self.classifyArchKeywords(url: url, archAttr: archAttr)
+        let isExplicitUniversal = tags.hasUniversal || (tags.hasArm && tags.hasIntel)
+
+        if !isArm64Host {
+            // Intel (x86_64) host: reject ARM-only builds outright
+            if tags.hasArm && !isExplicitUniversal && !tags.hasIntel {
+                return -10
+            }
+            if tags.hasIntel { return 6 }
+            if isExplicitUniversal { return 5 }
+            return 1
         } else {
-            if isArm64Host && (lower.contains("arm64") || lower.contains("aarch64") || lower.contains("apple-silicon")) { score += 3 }
-            else if !isArm64Host && (lower.contains("x86_64") || lower.contains("x64") || lower.contains("intel")) { score += 3 }
-            else if lower.contains("universal") { score += 2 }
-            else if isArm64Host && (lower.contains("-x64.") || lower.contains("_x64.") || lower.contains("x86_64")) { score -= 2 }
-            else if !isArm64Host && (lower.contains("arm64") || lower.contains("aarch64")) { score -= 2 }
+            // Apple Silicon (arm64) host
+            if tags.hasArm { return 6 }
+            if isExplicitUniversal { return 5 }
+            if tags.hasIntel && !isExplicitUniversal && !tags.hasArm {
+                return requireArm64IfAvailable ? -10 : -5
+            }
+            return 1
         }
-        return score
     }
 
     func parser(
@@ -227,10 +249,21 @@ final class SparkleParserDelegate: NSObject, XMLParserDelegate {
             if let maxOs = currentItemMaxOS, !maxOs.isEmpty, DepItemCompare.compare(currentOSVersion, maxOs) > 0 {
                 return
             }
-            if bestVersion == nil || DepItemCompare.isNewer(latest: ver, latestBuild: chosenBuild, thanInstalled: bestVersion!, installedBuild: bestBuild, sourceIsCask: false, allowPrerelease: allowPrerelease) {
+            var shouldReplace = false
+            if let curBest = bestVersion {
+                if DepItemCompare.isNewer(latest: ver, latestBuild: chosenBuild, thanInstalled: curBest, installedBuild: bestBuild, sourceIsCask: false, allowPrerelease: allowPrerelease) {
+                    shouldReplace = true
+                } else if DepItemCompare.compare(ver, curBest) == 0 && currentItemUrlScore > bestScore {
+                    shouldReplace = true
+                }
+            } else {
+                shouldReplace = true
+            }
+            if shouldReplace {
                 bestVersion = ver
                 bestBuild = chosenBuild
                 bestUrl = url
+                bestScore = currentItemUrlScore
             }
         }
     }
@@ -439,7 +472,7 @@ final class UpdaterViewModel: ObservableObject {
     @Published var showLog = false
     @Published var isNightMode: Bool = UserDefaults.standard.bool(forKey: "SequoiaGuardNightMode")
 
-    private let includeHomebrew = true
+    private let includeHomebrew = false
     private let includeMas = true
     private let scheduledLogRelPath = "Library/Logs/sequoiaguard.log"
     private let nightModeStorageKey = "SequoiaGuardNightMode"
@@ -635,7 +668,8 @@ final class UpdaterViewModel: ObservableObject {
                 homepageUrl: entry.homepageUrl,
                 expectedSha256: entry.expectedSha256,
                 masId: entry.masId,
-                brokenReason: entry.brokenReason
+                brokenReason: entry.brokenReason,
+                archLabel: entry.archLabel
             )
         }
     }
@@ -644,21 +678,26 @@ final class UpdaterViewModel: ObservableObject {
     private var cachedPrereleaseCatalog: [String: VendorCatalogEntry] = [:]
     private var cachedVendorCatalogAt: Date? = nil
 
-    private func macosVariationKey() -> String {
+    private func macosBaseVariationKey() -> String {
         let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        #if arch(arm64)
-        let prefix = "arm64_"
-        #else
-        let prefix = ""
-        #endif
         switch major {
-        case 26...: return prefix + "tahoe"
-        case 15: return prefix + "sequoia"
-        case 14: return prefix + "sonoma"
-        case 13: return prefix + "ventura"
-        case 12: return prefix + "monterey"
-        default: return prefix + "sequoia"
+        case 27...: return "golden_gate"
+        case 26: return "tahoe"
+        case 15: return "sequoia"
+        case 14: return "sonoma"
+        case 13: return "ventura"
+        case 12: return "monterey"
+        default: return "sequoia"
         }
+    }
+
+    private func macosVariationKey() -> String {
+        let base = macosBaseVariationKey()
+        #if arch(arm64)
+        return "arm64_" + base
+        #else
+        return base
+        #endif
     }
 
     private func normalizeAppKey(_ s: String) -> String {
@@ -784,6 +823,53 @@ final class UpdaterViewModel: ObservableObject {
         return targets
     }
 
+    private func checkCaskCompatibility(_ cask: [String: Any], variation: [String: Any]?, rawUrl: String) -> (ok: Bool, supportsIntel: Bool, supportsArm: Bool) {
+        let dep = (variation?["depends_on"] as? [String: Any]) ?? (cask["depends_on"] as? [String: Any])
+        if let mac = dep?["macos"] as? [String: Any] {
+            if let gte = mac[">="] as? [String], let req = gte.first, DepItemCompare.compare(currentOSVersion, req) < 0 {
+                return (false, false, false)
+            }
+            if let gt = mac[">"] as? [String], let req = gt.first, DepItemCompare.compare(currentOSVersion, req) <= 0 {
+                return (false, false, false)
+            }
+            if let lte = mac["<="] as? [String], let req = lte.first, DepItemCompare.compare(currentOSVersion, req) > 0 {
+                return (false, false, false)
+            }
+            if let eq = mac["=="] as? [String], !eq.isEmpty {
+                let currentMajor = String(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+                let matched = eq.contains { $0 == currentMajor || DepItemCompare.compare(currentOSVersion, $0) == 0 }
+                if !matched {
+                    return (false, false, false)
+                }
+            }
+        }
+
+        var supportsIntel = true
+        var supportsArm = true
+        if let archList = dep?["arch"] as? [[String: Any]], !archList.isEmpty {
+            let types = archList.compactMap { ($0["type"] as? String)?.lowercased() }
+            if !types.isEmpty {
+                supportsIntel = types.contains("intel")
+                supportsArm = types.contains("arm")
+            }
+        }
+
+        let tags = SparkleParserDelegate.classifyArchKeywords(url: rawUrl)
+        let isExplicitUni = tags.hasUniversal || (tags.hasArm && tags.hasIntel)
+        if tags.hasArm && !isExplicitUni && !tags.hasIntel {
+            supportsIntel = false
+        } else if tags.hasIntel && !isExplicitUni && !tags.hasArm {
+            supportsArm = false
+        }
+
+        #if arch(x86_64)
+        if !supportsIntel {
+            return (false, false, supportsArm)
+        }
+        #endif
+        return (true, supportsIntel, supportsArm)
+    }
+
     private func fetchVendorCatalog(forceRefresh: Bool = false) -> (stable: [String: VendorCatalogEntry], prerelease: [String: VendorCatalogEntry]) {
         if !forceRefresh, let fetchedAt = cachedVendorCatalogAt, Date().timeIntervalSince(fetchedAt) < 600, !cachedStableCatalog.isEmpty {
             return (cachedStableCatalog, cachedPrereleaseCatalog)
@@ -802,13 +888,18 @@ final class UpdaterViewModel: ObservableObject {
                 return
             }
             let varKey = self.macosVariationKey()
+            let baseVarKey = self.macosBaseVariationKey()
             for c in arr {
                 if (c["deprecated"] as? Bool) == true || (c["disabled"] as? Bool) == true { continue }
                 let token = (c["token"] as? String) ?? ""
                 let tokenLower = token.lowercased()
 
                 let variations = c["variations"] as? [String: [String: Any]]
-                let v = variations?[varKey]
+                let v = variations?[varKey] ?? (baseVarKey != varKey ? variations?[baseVarKey] : nil)
+                let rawUrl = (v?["url"] as? String) ?? (c["url"] as? String) ?? ""
+                let compat = self.checkCaskCompatibility(c, variation: v, rawUrl: rawUrl)
+                if !compat.ok { continue }
+
                 let rawVer = (v?["version"] as? String) ?? (c["version"] as? String) ?? ""
                 let split = DepItemCompare.splitVersion(rawVer)
                 let cleanVer = DepItemCompare.isPlaceholder(split.core) ? "" : split.core
@@ -831,7 +922,6 @@ final class UpdaterViewModel: ObservableObject {
                     || tokenLower.hasSuffix("-insiders")
                     || DepItemCompare.isPrereleaseVersion(rawVer)
 
-                let rawUrl = (v?["url"] as? String) ?? (c["url"] as? String) ?? ""
                 let rawSha = (v?["sha256"] as? String) ?? (c["sha256"] as? String)
                 let sha = (rawSha?.count == 64) ? rawSha : nil
                 let homepage = c["homepage"] as? String
@@ -845,7 +935,9 @@ final class UpdaterViewModel: ObservableObject {
                     bundleVersion: bVer,
                     downloadUrl: dlUrl,
                     homepage: homepage,
-                    sha256: sha
+                    sha256: sha,
+                    supportsIntel: compat.supportsIntel,
+                    supportsArm: compat.supportsArm
                 )
                 var exactAppKeys: [String] = []
                 var appBaseNorms: [String] = []
@@ -900,7 +992,7 @@ final class UpdaterViewModel: ObservableObject {
         return (stableMap, preMap)
     }
 
-    private func checkSparkleFeed(_ feedUrlString: String, allowPrerelease: Bool = false) -> (version: String, build: String?, downloadUrl: String)? {
+    private func checkSparkleFeed(_ feedUrlString: String, allowPrerelease: Bool = false, requireArm64IfAvailable: Bool = false) -> (version: String, build: String?, downloadUrl: String)? {
         guard let url = URL(string: feedUrlString), url.scheme == "https" else { return nil }
         var result: (String, String?, String)?
         let sem = DispatchSemaphore(value: 0)
@@ -910,7 +1002,11 @@ final class UpdaterViewModel: ObservableObject {
         URLSession.shared.dataTask(with: req) { data, _, _ in
             defer { sem.signal() }
             guard let data = data else { return }
-            let delegate = SparkleParserDelegate(currentOSVersion: self.currentOSVersion, allowPrerelease: allowPrerelease)
+            let delegate = SparkleParserDelegate(
+                currentOSVersion: self.currentOSVersion,
+                allowPrerelease: allowPrerelease,
+                requireArm64IfAvailable: requireArm64IfAvailable
+            )
             let parser = XMLParser(data: data)
             parser.delegate = delegate
             if parser.parse(), let ver = delegate.bestVersion, let dl = delegate.bestUrl {
@@ -958,12 +1054,83 @@ final class UpdaterViewModel: ObservableObject {
         return false
     }
 
-    private func discoverAppBundles() -> (validPaths: [String], lockedBroken: [String: String], cleanedNotes: [String]) {
+    private func readUInt32BE(_ d: Data, at offset: Int) -> UInt32 {
+        (UInt32(d[offset]) << 24) | (UInt32(d[offset + 1]) << 16) | (UInt32(d[offset + 2]) << 8) | UInt32(d[offset + 3])
+    }
+
+    private func readUInt32LE(_ d: Data, at offset: Int) -> UInt32 {
+        UInt32(d[offset]) | (UInt32(d[offset + 1]) << 8) | (UInt32(d[offset + 2]) << 16) | (UInt32(d[offset + 3]) << 24)
+    }
+
+    private func cpuName(for cpuType: UInt32) -> String? {
+        switch cpuType {
+        case 0x01000007: return "x86_64"
+        case 0x0100000C, 0x0200000C: return "arm64"
+        case 0x00000007: return "i386"
+        default: return nil
+        }
+    }
+
+    private func detectBinaryArchs(executablePath: String) -> Set<String> {
+        let resolved = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().path
+        guard let fh = FileHandle(forReadingAtPath: resolved) else { return [] }
+        defer { try? fh.close() }
+        let header = fh.readData(ofLength: 4096)
+        if header.count >= 2 && header[0] == 0x23 && header[1] == 0x21 {
+            // "#!" script launcher
+            return ["x86_64", "arm64"]
+        }
+        guard header.count >= 8 else { return [] }
+        let magicBE = readUInt32BE(header, at: 0)
+        let magicLE = readUInt32LE(header, at: 0)
+        var archs: Set<String> = []
+
+        if magicBE == 0xCAFEBABE || magicBE == 0xCAFEBABF {
+            let nfat = min(Int(readUInt32BE(header, at: 4)), 16)
+            let stride = (magicBE == 0xCAFEBABF) ? 32 : 20
+            for i in 0..<nfat {
+                let off = 8 + i * stride
+                guard off + 4 <= header.count else { break }
+                if let name = cpuName(for: readUInt32BE(header, at: off)) {
+                    archs.insert(name)
+                }
+            }
+        } else if magicLE == 0xFEEDFACF || magicLE == 0xFEEDFACE {
+            if let name = cpuName(for: readUInt32LE(header, at: 4)) {
+                archs.insert(name)
+            }
+        } else if magicBE == 0xFEEDFACF || magicBE == 0xFEEDFACE {
+            if let name = cpuName(for: readUInt32BE(header, at: 4)) {
+                archs.insert(name)
+            }
+        }
+        if archs.isEmpty {
+            let res = runShell("lipo -archs " + shellEscape(resolved) + " 2>/dev/null")
+            archs = Set(res.stdout.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        }
+        return archs
+    }
+
+    private func archDisplayLabel(for archs: Set<String>) -> String? {
+        if archs.contains("arm64") && archs.contains("x86_64") { return "Universal" }
+        if archs.contains("arm64") { return "Apple Silicon" }
+        if archs.contains("x86_64") {
+            #if arch(arm64)
+            return "Intel (Rosetta)"
+            #else
+            return "Intel"
+            #endif
+        }
+        return nil
+    }
+
+    private func discoverAppBundles() -> (validPaths: [String], lockedBroken: [String: String], archsByPath: [String: Set<String>], cleanedNotes: [String]) {
         let fm = FileManager.default
         let roots = ["/Applications", homePath("Applications")]
         let skipSubdirs: Set<String> = ["Trash", ".Trash", "Backups", "Previous Systems"]
         var validPaths: [String] = []
         var lockedBroken: [String: String] = [:]
+        var archsByPath: [String: Set<String>] = [:]
         var seenResolved: Set<String> = []
         var cleanedNotes: [String] = []
 
@@ -1036,6 +1203,18 @@ final class UpdaterViewModel: ObservableObject {
                                 handleGhostStub(path: fullPath, reason: "empty executable stub")
                                 continue
                             }
+                            let archs = detectBinaryArchs(executablePath: execPath)
+                            if !archs.isEmpty {
+                                archsByPath[fullPath] = archs
+                                #if arch(x86_64)
+                                if !archs.contains("x86_64") {
+                                    seenResolved.insert(resolved)
+                                    lockedBroken[fullPath] = "Apple Silicon (ARM64) build — incompatible with Intel Mac"
+                                    validPaths.append(fullPath)
+                                    continue
+                                }
+                                #endif
+                            }
                             if hasMissingAppResources(appPath: fullPath, info: info) {
                                 seenResolved.insert(resolved)
                                 lockedBroken[fullPath] = "partial uninstall leftover (missing app resources/icons)"
@@ -1064,7 +1243,7 @@ final class UpdaterViewModel: ObservableObject {
         for lockedPath in lockedBroken.keys where !validPaths.contains(lockedPath) {
             validPaths.append(lockedPath)
         }
-        return (validPaths, lockedBroken, cleanedNotes)
+        return (validPaths, lockedBroken, archsByPath, cleanedNotes)
     }
 
     private func cleanupOrphanedCask(token: String) -> Bool {
@@ -1178,6 +1357,7 @@ final class UpdaterViewModel: ObservableObject {
             cleanupLogs.append(contentsOf: discovery.cleanedNotes)
             let validAppPaths = discovery.validPaths
             let lockedBrokenMap = discovery.lockedBroken
+            let archsByPath = discovery.archsByPath
             let validAppBaseNames = Set(validAppPaths.filter { lockedBrokenMap[$0] == nil }.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() })
 
             // 2. Pre-inspect Homebrew receipts so we can both cross-check installed app versions and purge orphaned casks immediately
@@ -1234,6 +1414,8 @@ final class UpdaterViewModel: ObservableObject {
                 guard fm.fileExists(atPath: appPath) else { continue }
                 let entry = URL(fileURLWithPath: appPath).lastPathComponent
                 let brokenIssue = lockedBrokenMap[appPath]
+                let appArchs = archsByPath[appPath] ?? []
+                let archTag = self.archDisplayLabel(for: appArchs)
                 let plistPath = appPath + "/Contents/Info.plist"
                 let info = self.readRawPlistDict(atPath: plistPath)
                 if info == nil && brokenIssue == nil {
@@ -1264,7 +1446,8 @@ final class UpdaterViewModel: ObservableObject {
                         homepageUrl: nil,
                         expectedSha256: nil,
                         masId: nil,
-                        brokenReason: brokenIssue
+                        brokenReason: brokenIssue,
+                        archLabel: archTag
                     ))
                     continue
                 }
@@ -1313,9 +1496,11 @@ final class UpdaterViewModel: ObservableObject {
                         homeUrl = "https://" + host
                     }
 
+                    let installedHasArm64 = appArchs.contains("arm64")
+
                     if let feed = feedUrl, feed.hasPrefix("https://") {
                         managerLabel = "Sparkle Appcast"
-                        if let sparkle = self.checkSparkleFeed(feed, allowPrerelease: wantsPre) {
+                        if let sparkle = self.checkSparkleFeed(feed, allowPrerelease: wantsPre, requireArm64IfAvailable: installedHasArm64) {
                             latestVer = sparkle.version
                             latestBuild = sparkle.build
                             dlUrl = sparkle.downloadUrl
@@ -1337,7 +1522,12 @@ final class UpdaterViewModel: ObservableObject {
                         }
                     } else if let cat = catalogMatch {
                         managerLabel = "Vendor Website"
-                        if !DepItemCompare.isPlaceholder(cat.version) {
+                        #if arch(arm64)
+                        let caskArchAllowed = !installedHasArm64 || cat.supportsArm
+                        #else
+                        let caskArchAllowed = cat.supportsIntel
+                        #endif
+                        if caskArchAllowed && !DepItemCompare.isPlaceholder(cat.version) {
                             latestVer = cat.version
                             latestBuild = cat.build
                             dlUrl = cat.downloadUrl
@@ -1364,7 +1554,7 @@ final class UpdaterViewModel: ObservableObject {
                                     allowPrerelease: wantsPre
                                 )
                             }
-                        } else if let dl = cat.downloadUrl {
+                        } else if caskArchAllowed, let dl = cat.downloadUrl {
                             dlUrl = dl
                         }
                     } else {
@@ -1397,7 +1587,8 @@ final class UpdaterViewModel: ObservableObject {
                         homepageUrl: homeUrl,
                         expectedSha256: sha256Hex,
                         masId: masId,
-                        brokenReason: nil
+                        brokenReason: nil,
+                        archLabel: archTag
                     )
                     lock.lock()
                     found.append(item)
@@ -1431,7 +1622,8 @@ final class UpdaterViewModel: ObservableObject {
                     homepageUrl: f["homepage"] as? String,
                     expectedSha256: nil,
                     masId: nil,
-                    brokenReason: nil
+                    brokenReason: nil,
+                    archLabel: nil
                 ))
             }
 
@@ -1478,7 +1670,8 @@ final class UpdaterViewModel: ObservableObject {
                     homepageUrl: c["homepage"] as? String,
                     expectedSha256: nil,
                     masId: nil,
-                    brokenReason: nil
+                    brokenReason: nil,
+                    archLabel: nil
                 ))
             }
 
@@ -1584,7 +1777,8 @@ final class UpdaterViewModel: ObservableObject {
                 homepageUrl: entry.homepageUrl,
                 expectedSha256: entry.expectedSha256,
                 masId: entry.masId,
-                brokenReason: entry.brokenReason
+                brokenReason: entry.brokenReason,
+                archLabel: entry.archLabel
             )
         }
     }
@@ -1747,11 +1941,17 @@ final class UpdaterViewModel: ObservableObject {
             }
             if let execName = newInfo["CFBundleExecutable"] as? String {
                 let execPath = newAppPath + "/Contents/MacOS/" + execName
+                let newArchs = detectBinaryArchs(executablePath: execPath)
                 #if arch(x86_64)
-                let archRes = runShell("lipo -archs " + shellEscape(execPath))
-                let archs = archRes.stdout.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-                if !archs.contains("x86_64") {
-                    return (false, "Skipped \(name): update lacks Intel x86_64 support.")
+                if !newArchs.isEmpty && !newArchs.contains("x86_64") {
+                    return (false, "Skipped \(name): update is Apple Silicon (arm64) only and cannot run on Intel x86_64.")
+                }
+                #elseif arch(arm64)
+                let oldInfo = readRawPlistDict(atPath: targetAppPath + "/Contents/Info.plist")
+                let oldExecName = (oldInfo?["CFBundleExecutable"] as? String) ?? execName
+                let oldArchs = detectBinaryArchs(executablePath: targetAppPath + "/Contents/MacOS/" + oldExecName)
+                if !newArchs.isEmpty && oldArchs.contains("arm64") && !newArchs.contains("arm64") {
+                    return (false, "Skipped \(name): update lacks native Apple Silicon (arm64) support.")
                 }
                 #endif
             }
@@ -1834,12 +2034,17 @@ final class UpdaterViewModel: ObservableObject {
     }
 
     private let selfRepoStorageKey = "SequoiaGuardSelfUpdateRepo"
+    private let defaultSelfUpdateRepo = "ranx-xerox/Xguard"
     private let keychainService = "com.sequoia.depguard.github"
     private let keychainAccount = "self-update-token"
 
     func currentSelfUpdateRepo() -> String {
         let saved = UserDefaults.standard.string(forKey: selfRepoStorageKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return saved.isEmpty ? "ranx-xerox/SequoiaGuard" : saved
+        let lower = saved.lowercased()
+        if saved.isEmpty || ((lower == "ranx-xerox/sequoiaguard" || lower == "ranx-xerox/sequoiaupdate") && defaultSelfUpdateRepo.lowercased() != lower) {
+            return defaultSelfUpdateRepo
+        }
+        return saved
     }
 
     func setSelfUpdateRepo(_ repo: String) {
@@ -2403,10 +2608,12 @@ struct DashboardView: View {
 
     private func rowSubtitle(_ item: DepItem) -> String {
         let displayPath = item.appPath.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+        let archPart = item.archLabel.map { " · \($0)" } ?? ""
+        let pathPart = displayPath.map { " · \($0)" } ?? ""
         if let broken = item.brokenReason {
-            return displayPath != nil ? "\(broken) · \(displayPath!)" : broken
+            return "\(broken)\(pathPart)"
         }
-        return displayPath != nil ? "\(item.manager) · \(displayPath!)" : item.manager
+        return "\(item.manager)\(archPart)\(pathPart)"
     }
 
     var body: some View {
@@ -3506,7 +3713,11 @@ cat <<'EOF_SCRIPT' > "$APP_DIR/Contents/Resources/sequoia-autoupdate.sh"
 # Generated for Universal (Apple Silicon arm64 + Intel x86_64) macOS launchd execution
 set -uo pipefail
 
-export PATH="/usr/local/bin:/usr/local/sbin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+if [[ "$(uname -m)" == "arm64" && -d /opt/homebrew ]]; then
+  export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+else
+  export PATH="/usr/local/bin:/usr/local/sbin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+fi
 LOG_FILE="$HOME/Library/Logs/sequoiaguard.log"
 LOCK_FILE="/tmp/com.sequoia.depguard.lock"
 BACKUP_DIR="$HOME/.config/sequoiaguard/backups"
@@ -3570,12 +3781,15 @@ parse_sparkle_update() {
   local xml_file="$1"
   local current_ver="$2"
   local host_os="$3"
-  /usr/bin/osascript -l JavaScript - "$xml_file" "$current_ver" "$host_os" <<'EOF_JXA'
+  local host_arch="$4"
+  /usr/bin/osascript -l JavaScript - "$xml_file" "$current_ver" "$host_os" "$host_arch" <<'EOF_JXA'
 ObjC.import("Foundation");
 function run(argv) {
   const xmlPath = argv[0];
   const curVer = argv[1] || "0";
   const hostOs = argv[2] || "15.0";
+  const hostArch = argv[3] || "x86_64";
+  const isArmHost = hostArch === "arm64";
   const verTuple = (v) => (String(v).match(/\d+/g) || [0]).map(Number);
   const cmpVer = (a, b) => {
     const pa = verTuple(a), pb = verTuple(b), n = Math.max(pa.length, pb.length);
@@ -3584,6 +3798,26 @@ function run(argv) {
       if (va < vb) return -1; if (va > vb) return 1;
     }
     return 0;
+  };
+  const isPreVer = (s) => /(?:^|[._-])(alpha|beta|rc|pre|pretest|preview|canary|nightly|snapshot|dev)(?:[0-9._-]|$)|\d+(?:\.\d+)+(?:a|b|rc)\d+/i.test(String(s || ""));
+  const archScore = (url, archAttr) => {
+    const u = String(url || "").toLowerCase();
+    const a = String(archAttr || "").toLowerCase();
+    if (u.includes(".delta") || u.includes("delta.") || isPreVer(u)) return -10;
+    const armTag = /(?:arm64|aarch64|apple[-_]?silicon|applesilicon|[-_\/]arm(?:[._\/]|$)|[-_]m[1-4](?:[._\/]|$))/.test(a + " " + u);
+    const intelTag = /(?:x86_64|x64|amd64|[-_\/]intel(?:[._\/]|$))/.test(a + " " + u) || a.includes("intel");
+    const uniTag = (a + " " + u).includes("universal") || (armTag && intelTag);
+    if (!isArmHost) {
+      if (armTag && !uniTag && !intelTag) return -10;
+      if (intelTag) return 6;
+      if (uniTag) return 5;
+      return 1;
+    } else {
+      if (armTag) return 6;
+      if (uniTag) return 5;
+      if (intelTag && !uniTag && !armTag) return -5;
+      return 1;
+    }
   };
   const textOf = (node, xpath) => {
     const arr = node.nodesForXPathError(xpath, null);
@@ -3596,11 +3830,11 @@ function run(argv) {
   if (!doc || doc.isNil()) return "";
   const items = doc.nodesForXPathError("//item", null);
   if (!items || items.isNil()) return "";
-  let bestVer = "", bestUrl = "";
+  let bestVer = "", bestUrl = "", bestScore = -1;
   for (let i = 0; i < items.count; i++) {
     const item = items.objectAtIndex(i);
     const channel = textOf(item, "*[local-name()='channel']");
-    if (channel && channel.toLowerCase() !== "release") continue;
+    if (channel && !["release", "stable", "default"].includes(channel.toLowerCase())) continue;
     const minOs = textOf(item, "*[local-name()='minimumSystemVersion']");
     if (minOs && cmpVer(hostOs, minOs) < 0) continue;
     const maxOs = textOf(item, "*[local-name()='maximumSystemVersion']");
@@ -3612,13 +3846,18 @@ function run(argv) {
       const urlAttr = el.attributeForName("url");
       const svAttr = el.attributeForName("sparkle:shortVersionString") || el.attributeForName("sparkle:version");
       const encMinAttr = el.attributeForName("sparkle:minimumSystemVersion");
+      const encArchAttr = el.attributeForName("sparkle:architecture") || el.attributeForName("architecture");
       if (!urlAttr || !svAttr) continue;
       const encMin = encMinAttr ? ObjC.unwrap(encMinAttr.stringValue) : "";
       if (encMin && cmpVer(hostOs, encMin) < 0) continue;
       const url = ObjC.unwrap(urlAttr.stringValue);
+      const urlPath = url.split("?")[0].toLowerCase();
       const sv = ObjC.unwrap(svAttr.stringValue);
-      if (url.startsWith("https://") && (url.endsWith(".zip") || url.endsWith(".dmg")) && sv) {
-        if (!bestVer || cmpVer(sv, bestVer) > 0) { bestVer = sv; bestUrl = url; }
+      if (isPreVer(sv)) continue;
+      const sc = archScore(url, encArchAttr ? ObjC.unwrap(encArchAttr.stringValue) : "");
+      if (sc >= 0 && url.startsWith("https://") && (urlPath.endsWith(".zip") || urlPath.endsWith(".dmg")) && sv) {
+        const cmp = bestVer ? cmpVer(sv, bestVer) : 1;
+        if (!bestVer || cmp > 0 || (cmp === 0 && sc > bestScore)) { bestVer = sv; bestUrl = url; bestScore = sc; }
       }
     }
   }
@@ -3646,7 +3885,7 @@ for app_dir in /Applications/*.app(N) "$HOME"/Applications/*.app(N); do
     rm -f "$xml_tmp"
     continue
   fi
-  match=$(parse_sparkle_update "$xml_tmp" "$cur_ver" "$HOST_OS_VER" 2>/dev/null || true)
+  match=$(parse_sparkle_update "$xml_tmp" "$cur_ver" "$HOST_OS_VER" "$HOST_ARCH" 2>/dev/null || true)
   rm -f "$xml_tmp"
   [[ -n "$match" ]] || continue
   best_ver="${match%%|*}"
@@ -3680,10 +3919,18 @@ for app_dir in /Applications/*.app(N) "$HOME"/Applications/*.app(N); do
       compat_ok=0
     fi
     cand_exec=$(/usr/bin/plutil -extract CFBundleExecutable raw "$cand/Contents/Info.plist" 2>/dev/null || true)
-    if [[ "$compat_ok" -eq 1 && "$HOST_ARCH" == "x86_64" && -n "$cand_exec" && -f "$cand/Contents/MacOS/$cand_exec" ]]; then
-      if ! /usr/bin/lipo -archs "$cand/Contents/MacOS/$cand_exec" 2>/dev/null | grep -qw "x86_64"; then
-        log "Skipped $app_name $best_ver: update does not include Intel x86_64 binary"
+    if [[ "$compat_ok" -eq 1 && -n "$cand_exec" && -f "$cand/Contents/MacOS/$cand_exec" ]]; then
+      cand_archs=$(/usr/bin/lipo -archs "$cand/Contents/MacOS/$cand_exec" 2>/dev/null || true)
+      if [[ "$HOST_ARCH" == "x86_64" ]] && ! echo "$cand_archs" | grep -qw "x86_64"; then
+        log "Skipped $app_name $best_ver: update does not include Intel x86_64 binary ($cand_archs)"
         compat_ok=0
+      elif [[ "$HOST_ARCH" == "arm64" ]] && ! echo "$cand_archs" | grep -qw "arm64"; then
+        cur_exec=$(/usr/bin/plutil -extract CFBundleExecutable raw "$app_dir/Contents/Info.plist" 2>/dev/null || true)
+        cur_archs=$([[ -n "$cur_exec" && -f "$app_dir/Contents/MacOS/$cur_exec" ]] && /usr/bin/lipo -archs "$app_dir/Contents/MacOS/$cur_exec" 2>/dev/null || true)
+        if echo "$cur_archs" | grep -qw "arm64"; then
+          log "Skipped $app_name $best_ver: update lacks Apple Silicon arm64 binary ($cand_archs)"
+          compat_ok=0
+        fi
       fi
     fi
   else
@@ -3702,30 +3949,6 @@ for app_dir in /Applications/*.app(N) "$HOME"/Applications/*.app(N); do
   rm -rf "$work_tmp"
 done
 
-if command -v brew >/dev/null 2>&1; then
-  # Pre-upgrade Brewfile snapshot for rollback visibility
-  brew bundle dump --force --file="$BACKUP_DIR/Brewfile.$(date +%Y%m%d-%H%M%S)" >>"$LOG_FILE" 2>&1 || true
-  brew update >>"$LOG_FILE" 2>&1
-  OUTDATED_FORMULAE=$(brew outdated --formula --quiet)
-  if [[ -n "$OUTDATED_FORMULAE" ]]; then
-    log "Upgrading Homebrew formulae: $(echo "$OUTDATED_FORMULAE" | tr "\n" " ")"
-    if brew upgrade --formula >>"$LOG_FILE" 2>&1; then
-      UPDATED_COUNT=$((UPDATED_COUNT + $(echo "$OUTDATED_FORMULAE" | wc -l | tr -d " ")))
-    fi
-  fi
-  OUTDATED_CASKS=$(brew outdated --cask --greedy --quiet)
-  if [[ -n "$OUTDATED_CASKS" ]]; then
-    if [[ -n "$OUTDATED_CASKS" ]]; then
-      log "Upgrading Homebrew casks: $(echo "$OUTDATED_CASKS" | tr "\n" " ")"
-      echo "$OUTDATED_CASKS" | xargs brew upgrade --cask >>"$LOG_FILE" 2>&1 || true
-      UPDATED_COUNT=$((UPDATED_COUNT + $(echo "$OUTDATED_CASKS" | wc -l | tr -d " ")))
-    fi
-  fi
-  brew autoremove >>"$LOG_FILE" 2>&1 || true
-  brew cleanup --prune=7 >>"$LOG_FILE" 2>&1 || true
-  brew doctor >>"$LOG_FILE" 2>&1 || log "Warning: brew doctor reported notices. Review log."
-fi
-
 if command -v mas >/dev/null 2>&1; then
   MAS_OUTDATED=$(mas outdated)
   if [[ -n "$MAS_OUTDATED" ]]; then
@@ -3733,21 +3956,6 @@ if command -v mas >/dev/null 2>&1; then
     mas upgrade >>"$LOG_FILE" 2>&1 || true
     UPDATED_COUNT=$((UPDATED_COUNT + 1))
   fi
-fi
-
-if command -v npm >/dev/null 2>&1; then
-  log "Updating global npm packages..."
-  npm update -g >>"$LOG_FILE" 2>&1 || true
-fi
-
-if command -v pipx >/dev/null 2>&1; then
-  log "Upgrading pipx Python environments..."
-  pipx upgrade-all >>"$LOG_FILE" 2>&1 || true
-fi
-
-if command -v rustup >/dev/null 2>&1; then
-  log "Updating Rust toolchains..."
-  rustup update >>"$LOG_FILE" 2>&1 || true
 fi
 
 log "Completed maintenance cycle. Packages updated: $UPDATED_COUNT"
