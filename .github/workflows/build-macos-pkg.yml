@@ -1,4 +1,4 @@
-# Save as: .github/workflows/build-macos-pkg.yml
+# Save as: .github/workflows/build-macos-pkg.yml in ranx-xerox/Xguard
 # Place build-sequoiaguard-universal.command in your repo root (chmod +x)
 name: Build SequoiaGuard Universal macOS App & PKG
 
