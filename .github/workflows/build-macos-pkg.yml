@@ -47,10 +47,13 @@ jobs:
           mkdir -p dist-artifacts
           cp "$HOME/Desktop/Xguard-Universal.pkg" dist-artifacts/
 
-      - name: Verify Universal Mach-O architectures
+      - name: Verify Universal Mach-O architectures (arm64 + x86_64)
         run: |
           pkgutil --expand-full dist-artifacts/Xguard-Universal.pkg /tmp/pkg-check
-          lipo -archs /tmp/pkg-check/Xguard-component.pkg/Payload/Applications/Xguard.app/Contents/MacOS/Xguard
+          ARCHS=$(lipo -archs /tmp/pkg-check/Xguard-component.pkg/Payload/Applications/Xguard.app/Contents/MacOS/Xguard)
+          echo "Verified architectures: $ARCHS"
+          echo "$ARCHS" | grep -qw "arm64"
+          echo "$ARCHS" | grep -qw "x86_64"
 
       - name: Upload Xguard-Universal.pkg Artifact
         uses: actions/upload-artifact@v4
