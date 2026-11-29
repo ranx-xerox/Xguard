@@ -1,7 +1,7 @@
 #!/bin/zsh
-# SequoiaGuard Universal macOS .app & .pkg Builder (arm64 + x86_64)
-# Builds a true Universal Mach-O binary via swiftc + lipo, wraps SequoiaGuard.app,
-# and packages SequoiaGuard-Universal.pkg via pkgbuild + productbuild for any Mac.
+# Xguard Universal macOS .app & .pkg Builder (arm64 + x86_64)
+# Builds a true Universal Mach-O binary via swiftc + lipo, wraps Xguard.app,
+# and packages Xguard-Universal.pkg via pkgbuild + productbuild for any Mac.
 set -euo pipefail
 
 if ! command -v swiftc >/dev/null 2>&1 || ! command -v pkgbuild >/dev/null 2>&1; then
@@ -10,17 +10,16 @@ if ! command -v swiftc >/dev/null 2>&1 || ! command -v pkgbuild >/dev/null 2>&1;
   exit 1
 fi
 
-WORK_DIR="$(mktemp -d /tmp/sequoiaguard-build.XXXXXX)"
+WORK_DIR="$(mktemp -d /tmp/xguard-build.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-APP_NAME="SequoiaGuard"
+APP_NAME="Xguard"
 BUNDLE_ID="com.sequoia.depguard"
 VERSION="${SEQUOIA_BUILD_VERSION:-1.0.0}"
 BUILD_NUMBER="${SEQUOIA_BUILD_NUMBER:-1}"
 APP_DIR="$WORK_DIR/payload/Applications/$APP_NAME.app"
 PKG_SCRIPTS="$WORK_DIR/pkg-scripts"
-OUT_PKG="$HOME/Desktop/SequoiaGuard-Universal.pkg"
-OUT_APP_ZIP="$HOME/Desktop/SequoiaGuard-Universal-App.zip"
+OUT_PKG="$HOME/Desktop/Xguard-Universal.pkg"
 
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$PKG_SCRIPTS"
 
@@ -879,7 +878,7 @@ final class UpdaterViewModel: ObservableObject {
         var preMap: [String: VendorCatalogEntry] = [:]
         let sem = DispatchSemaphore(value: 0)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
-        req.setValue("SequoiaGuard/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("Xguard/1.0", forHTTPHeaderField: "User-Agent")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         URLSession.shared.dataTask(with: req) { data, _, _ in
             defer { sem.signal() }
@@ -997,7 +996,7 @@ final class UpdaterViewModel: ObservableObject {
         var result: (String, String?, String)?
         let sem = DispatchSemaphore(value: 0)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 9)
-        req.setValue("SequoiaGuard/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("Xguard/1.0", forHTTPHeaderField: "User-Agent")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         URLSession.shared.dataTask(with: req) { data, _, _ in
             defer { sem.signal() }
@@ -1883,7 +1882,7 @@ final class UpdaterViewModel: ObservableObject {
         defer { try? fm.removeItem(atPath: tmpDir) }
 
         let archivePath = tmpDir + "/update.bin"
-        let dlRes = runShell("curl -fsSL -A 'SequoiaGuard/1.0' " + shellEscape(downloadUrl) + " -o " + shellEscape(archivePath))
+        let dlRes = runShell("curl -fsSL -A 'Xguard/1.0' " + shellEscape(downloadUrl) + " -o " + shellEscape(archivePath))
         guard dlRes.status == 0 else {
             return (false, "Download failed for \(name).")
         }
@@ -2103,7 +2102,7 @@ final class UpdaterViewModel: ObservableObject {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
             kSecAttrAccount as String: keychainAccount,
-            kSecAttrLabel as String: "SequoiaGuard Private GitHub Token",
+            kSecAttrLabel as String: "Xguard Private GitHub Token",
             kSecValueData as String: data
         ]
         return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
@@ -2123,7 +2122,7 @@ final class UpdaterViewModel: ObservableObject {
         let sem = DispatchSemaphore(value: 0)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
-        req.setValue("SequoiaGuard/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("Xguard/1.0", forHTTPHeaderField: "User-Agent")
         for (field, val) in headers {
             req.setValue(val, forHTTPHeaderField: field)
         }
@@ -2152,7 +2151,7 @@ final class UpdaterViewModel: ObservableObject {
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        var args = ["-fsSL", "-A", "SequoiaGuard/1.0"]
+        var args = ["-fsSL", "-A", "Xguard/1.0"]
         var stdinPipe: Pipe? = nil
         if let token = authToken, !token.isEmpty {
             args.append(contentsOf: ["-K", "-"])
@@ -2190,20 +2189,20 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
-    private func installSelfUpdate(downloadUrl: String, newVersion: String, usePrivateAuth: Bool) {
+    private func installSelfUpdate(downloadUrl: String, newVersion: String, usePrivateAuth: Bool, isPkg: Bool) {
         let currentAppPath = Bundle.main.bundlePath
         let expectedBundleId = Bundle.main.bundleIdentifier ?? "com.sequoia.depguard"
         let token = usePrivateAuth ? loadGitHubToken() : nil
-        statusMessage = "Downloading SequoiaGuard v\(newVersion)..."
+        statusMessage = "Downloading Xguard v\(newVersion)..."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let tmpDir = NSTemporaryDirectory() + "sg-self-" + UUID().uuidString
+            let tmpDir = NSTemporaryDirectory() + "xg-self-" + UUID().uuidString
             let fm = FileManager.default
             try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
             defer { try? fm.removeItem(atPath: tmpDir) }
 
-            let zipPath = tmpDir + "/update.zip"
-            let dlRes = self.downloadReleaseArchive(urlString: downloadUrl, to: zipPath, authToken: token)
+            let archivePath = tmpDir + (isPkg ? "/update.pkg" : "/update.zip")
+            let dlRes = self.downloadReleaseArchive(urlString: downloadUrl, to: archivePath, authToken: token)
             guard dlRes.ok else {
                 DispatchQueue.main.async {
                     self.statusMessage = "Self-update download failed."
@@ -2214,17 +2213,82 @@ final class UpdaterViewModel: ObservableObject {
 
             let extractDir = tmpDir + "/extracted"
             try? fm.createDirectory(atPath: extractDir, withIntermediateDirectories: true)
-            let unz = self.runShell("ditto -xk " + self.shellEscape(zipPath) + " " + self.shellEscape(extractDir))
+            if isPkg {
+                let exp = self.runShell("/usr/sbin/pkgutil --expand-full " + self.shellEscape(archivePath) + " " + self.shellEscape(extractDir))
+                guard exp.status == 0 else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Could not expand Xguard.pkg update package."
+                    }
+                    return
+                }
+                let enumApps = (try? fm.subpathsOfDirectory(atPath: extractDir)) ?? []
+                guard let relApp = enumApps.first(where: { $0.hasSuffix("/Payload/Applications/Xguard.app") || $0.hasSuffix("/Payload/Applications/SequoiaGuard.app") }) else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Could not locate Xguard.app inside package."
+                    }
+                    return
+                }
+                let stagedApp = extractDir + "/" + relApp
+                let downloadedBundleId = self.readRawPlistDict(atPath: stagedApp + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String ?? ""
+                guard downloadedBundleId == expectedBundleId else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Rejected self-update: unexpected bundle identifier."
+                    }
+                    return
+                }
+                let verify = self.runShell("codesign --verify --deep --strict " + self.shellEscape(stagedApp))
+                guard verify.status == 0 else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Rejected self-update: code signature verification failed."
+                    }
+                    return
+                }
+                if let execName = self.readRawPlistDict(atPath: stagedApp + "/Contents/Info.plist")?["CFBundleExecutable"] as? String {
+                    let archs = self.detectBinaryArchs(executablePath: stagedApp + "/Contents/MacOS/" + execName)
+                    #if arch(x86_64)
+                    let hostNeeded = "x86_64"
+                    #else
+                    let hostNeeded = "arm64"
+                    #endif
+                    if !archs.isEmpty && !archs.contains(hostNeeded) {
+                        DispatchQueue.main.async {
+                            self.statusMessage = "Rejected self-update: package lacks \(hostNeeded) binary."
+                        }
+                        return
+                    }
+                }
+                let cmd = "/usr/sbin/installer -pkg " + self.shellEscape(archivePath) + " -target /"
+                let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                let osa = self.runShell("/usr/bin/osascript -e " + self.shellEscape("do shell script \"\(escaped)\" with administrator privileges"))
+                DispatchQueue.main.async {
+                    if osa.status == 0 {
+                        self.statusMessage = "Updated Xguard to v\(newVersion)."
+                        self.logOutput += "\n[Self-Update] Installed Xguard-Universal.pkg v\(newVersion).\n"
+                        let targetLaunch = fm.fileExists(atPath: "/Applications/Xguard.app") ? "/Applications/Xguard.app" : currentAppPath
+                        let relaunch = Process()
+                        relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                        relaunch.arguments = ["-n", targetLaunch]
+                        try? relaunch.run()
+                        NSApp.terminate(nil)
+                    } else {
+                        self.statusMessage = "Installer cancelled or failed."
+                        self.logOutput += "\n[Self-Update] Installer exited with status \(osa.status): \(osa.stderr)\n"
+                    }
+                }
+                return
+            }
+
+            let unz = self.runShell("ditto -xk " + self.shellEscape(archivePath) + " " + self.shellEscape(extractDir))
             guard unz.status == 0,
                   let appName = (try? fm.contentsOfDirectory(atPath: extractDir))?.first(where: { $0.hasSuffix(".app") }) else {
                 DispatchQueue.main.async {
-                    self.statusMessage = "Could not extract SequoiaGuard.app from release archive."
+                    self.statusMessage = "Could not extract Xguard.app from release archive."
                 }
                 return
             }
 
             let newAppPath = extractDir + "/" + appName
-            let downloadedBundleId = Bundle(path: newAppPath)?.bundleIdentifier ?? ""
+            let downloadedBundleId = self.readRawPlistDict(atPath: newAppPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String ?? ""
             guard downloadedBundleId == expectedBundleId else {
                 DispatchQueue.main.async {
                     self.statusMessage = "Rejected self-update: unexpected bundle identifier."
@@ -2240,19 +2304,20 @@ final class UpdaterViewModel: ObservableObject {
                 return
             }
 
+            let targetInstallPath = "/Applications/" + appName
             let replaceResult: (ok: Bool, message: String)
-            if fm.isWritableFile(atPath: currentAppPath) {
+            if fm.isWritableFile(atPath: currentAppPath) && currentAppPath == targetInstallPath {
                 do {
                     try fm.trashItem(at: URL(fileURLWithPath: currentAppPath), resultingItemURL: nil)
-                    let cp = self.runShell("ditto " + self.shellEscape(newAppPath) + " " + self.shellEscape(currentAppPath))
+                    let cp = self.runShell("ditto " + self.shellEscape(newAppPath) + " " + self.shellEscape(targetInstallPath))
                     replaceResult = cp.status == 0
-                        ? (true, "Updated SequoiaGuard to v\(newVersion).")
+                        ? (true, "Updated Xguard to v\(newVersion).")
                         : (false, "Copy failed: \(cp.stderr)")
                 } catch {
-                    replaceResult = self.replaceAppWithOsascript(name: "SequoiaGuard", newAppPath: newAppPath, targetAppPath: currentAppPath)
+                    replaceResult = self.replaceAppWithOsascript(name: "Xguard", newAppPath: newAppPath, targetAppPath: targetInstallPath)
                 }
             } else {
-                replaceResult = self.replaceAppWithOsascript(name: "SequoiaGuard", newAppPath: newAppPath, targetAppPath: currentAppPath)
+                replaceResult = self.replaceAppWithOsascript(name: "Xguard", newAppPath: newAppPath, targetAppPath: targetInstallPath)
             }
 
             DispatchQueue.main.async {
@@ -2261,7 +2326,7 @@ final class UpdaterViewModel: ObservableObject {
                 if replaceResult.ok {
                     let relaunch = Process()
                     relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                    relaunch.arguments = ["-n", currentAppPath]
+                    relaunch.arguments = ["-n", targetInstallPath]
                     try? relaunch.run()
                     NSApp.terminate(nil)
                 }
@@ -2272,7 +2337,7 @@ final class UpdaterViewModel: ObservableObject {
     func checkSelfUpdatesAndSecurity() {
         guard !isScanning && !isUpdating else { return }
         isScanning = true
-        statusMessage = "Checking SequoiaGuard security, JSON sources & CVE feeds..."
+        statusMessage = "Checking Xguard security, JSON sources & CVE feeds..."
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -2338,7 +2403,7 @@ final class UpdaterViewModel: ObservableObject {
                 }
                 report.append("• Runtime CVE Check: " + nodeStatus)
             } else {
-                report.append("• Runtime CVE Check: No local Node.js detected (SequoiaGuard is pure Swift)")
+                report.append("• Runtime CVE Check: No local Node.js detected (Xguard is pure Swift)")
             }
 
             let npmRes = self.runShell("command -v npm >/dev/null 2>&1 && npm ls -g --json --depth=0 || true")
@@ -2374,7 +2439,7 @@ final class UpdaterViewModel: ObservableObject {
                 }
             }
 
-            // 5. Check Private GitHub Releases for SequoiaGuard.app binary update
+            // 5. Check Private GitHub Releases for Xguard.app binary update
             let repo = self.currentSelfUpdateRepo()
             let ghToken = self.loadGitHubToken()
             var ghHeaders: [String: String] = [
@@ -2387,6 +2452,7 @@ final class UpdaterViewModel: ObservableObject {
             let gh = self.fetchJSONSync(urlString: "https://api.github.com/repos/\(repo)/releases/latest", headers: ghHeaders, timeout: 15)
             var foundReleaseVer: String? = nil
             var foundReleaseDownloadUrl: String? = nil
+            var foundReleaseIsPkg = false
             var usePrivateAssetAuth = false
             var foundReleasePage: String = "https://github.com/\(repo)/actions"
             var ghStatusNote = ""
@@ -2398,12 +2464,14 @@ final class UpdaterViewModel: ObservableObject {
                 let cleanTag = DepItemCompare.splitVersion(tag).core
                 if let htmlUrl = rel["html_url"] as? String { foundReleasePage = htmlUrl }
                 if let assets = rel["assets"] as? [[String: Any]] {
-                    let zipAsset = assets.first(where: {
-                        ($0["name"] as? String ?? "").lowercased() == "sequoiaguard-universal-app.zip"
-                    }) ?? assets.first(where: {
-                        ($0["name"] as? String ?? "").lowercased().hasSuffix(".zip")
-                    })
-                    if let asset = zipAsset {
+                    let pkgOrZipAsset =
+                        assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal.pkg" })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".pkg") })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal-app.zip" })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "sequoiaguard-universal-app.zip" })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".zip") })
+                    if let asset = pkgOrZipAsset {
+                        foundReleaseIsPkg = (asset["name"] as? String ?? "").lowercased().hasSuffix(".pkg")
                         if ghToken != nil, let apiAssetUrl = asset["url"] as? String {
                             foundReleaseDownloadUrl = apiAssetUrl
                             usePrivateAssetAuth = true
@@ -2414,48 +2482,48 @@ final class UpdaterViewModel: ObservableObject {
                 }
                 if DepItemCompare.compare(cleanTag, currentAppVer) > 0 {
                     foundReleaseVer = cleanTag
-                    ghStatusNote = "• SequoiaGuard Release (\(repo)): v\(cleanTag) ready for 1-click update (installed v\(currentAppVer))"
+                    ghStatusNote = "• Xguard Release (\(repo)): v\(cleanTag) ready for 1-click update (installed v\(currentAppVer))"
                 } else {
-                    ghStatusNote = "• SequoiaGuard Release (\(repo)): v\(currentAppVer) is up to date (latest v\(cleanTag))"
+                    ghStatusNote = "• Xguard Release (\(repo)): v\(currentAppVer) is up to date (latest v\(cleanTag))"
                 }
             } else if gh.status == 0 {
-                ghStatusNote = "• SequoiaGuard Release (\(repo)): Network check failed (\(gh.error ?? "no response"))"
+                ghStatusNote = "• Xguard Release (\(repo)): Network check failed (\(gh.error ?? "no response"))"
             } else if gh.status == 401 || gh.status == 403 {
                 needsTokenSetup = true
-                ghStatusNote = "• SequoiaGuard Release (\(repo)): Private GitHub token rejected or expired (HTTP \(gh.status))"
+                ghStatusNote = "• Xguard Release (\(repo)): Private GitHub token rejected or expired (HTTP \(gh.status))"
             } else if ghToken == nil {
                 needsTokenSetup = true
-                ghStatusNote = "• SequoiaGuard Release (\(repo)): Private repo — add a Read-only Keychain token to enable 1-click self-updates"
+                ghStatusNote = "• Xguard Release (\(repo)): Private repo — add a Read-only Keychain token to enable 1-click self-updates"
             } else {
                 needsTokenSetup = true
                 let apiMsg = (gh.data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["message"] as? String) ?? "Not Found"
-                ghStatusNote = "• SequoiaGuard Release (\(repo)): HTTP \(gh.status) (\(apiMsg)) — ensure token permissions are saved ('Update' clicked) with Contents: Read-only"
+                ghStatusNote = "• Xguard Release (\(repo)): HTTP \(gh.status) (\(apiMsg)) — ensure token permissions are saved ('Update' clicked) with Contents: Read-only"
             }
             report.append(ghStatusNote)
 
             let fullReport = report.joined(separator: "\n")
             DispatchQueue.main.async {
                 self.isScanning = false
-                self.logOutput += "\n[SequoiaGuard Self-Update & CVE Audit]\n" + fullReport + "\n"
+                self.logOutput += "\n[Xguard Self-Update & CVE Audit]\n" + fullReport + "\n"
                 self.showLog = true
                 self.statusMessage = foundReleaseVer != nil
-                    ? "SequoiaGuard v\(foundReleaseVer!) update available!"
-                    : "SequoiaGuard security & JSON/CVE feeds refreshed."
+                    ? "Xguard v\(foundReleaseVer!) update available!"
+                    : "Xguard security & JSON/CVE feeds refreshed."
                 self.scanDependencies()
 
                 let alert = NSAlert()
                 alert.alertStyle = selfSignedOk ? .informational : .warning
                 alert.messageText = foundReleaseVer != nil
-                    ? "SequoiaGuard v\(foundReleaseVer!) Update Available"
-                    : "SequoiaGuard Security & Source Audit"
+                    ? "Xguard v\(foundReleaseVer!) Update Available"
+                    : "Xguard Security & Source Audit"
                 alert.informativeText = fullReport
                 if let newVer = foundReleaseVer, let dlUrl = foundReleaseDownloadUrl {
-                    alert.addButton(withTitle: "Update SequoiaGuard Now")
+                    alert.addButton(withTitle: "Update Xguard Now")
                     alert.addButton(withTitle: "Open GitHub")
                     alert.addButton(withTitle: "Close")
                     let resp = alert.runModal()
                     if resp == .alertFirstButtonReturn {
-                        self.installSelfUpdate(downloadUrl: dlUrl, newVersion: newVer, usePrivateAuth: usePrivateAssetAuth)
+                        self.installSelfUpdate(downloadUrl: dlUrl, newVersion: newVer, usePrivateAuth: usePrivateAssetAuth, isPkg: foundReleaseIsPkg)
                     } else if resp == .alertSecondButtonReturn, let u = URL(string: foundReleasePage) {
                         NSWorkspace.shared.open(u)
                     }
@@ -2626,7 +2694,7 @@ struct DashboardView: View {
                         .frame(width: 32, height: 32)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("SequoiaGuard")
+                    Text("Xguard")
                         .font(.title2.bold())
                     Text(vm.statusMessage)
                         .font(.caption)
@@ -2791,7 +2859,7 @@ struct DashboardView: View {
                                         confirm.alertStyle = .warning
                                         confirm.messageText = "Move \(item.name) to Trash?"
                                         confirm.informativeText = item.appPath != nil
-                                            ? "This deletes \(item.appPath!) to Trash (using admin permission if protected) and removes it from SequoiaGuard."
+                                            ? "This deletes \(item.appPath!) to Trash (using admin permission if protected) and removes it from Xguard."
                                             : "This removes orphaned Homebrew Cask '\(item.name)' from your hard drive."
                                         confirm.addButton(withTitle: "Move to Trash")
                                         confirm.addButton(withTitle: "Cancel")
@@ -2862,7 +2930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "SequoiaGuard — macOS Dependency Updater"
+        win.title = "Xguard — macOS Dependency Updater"
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = hosting
@@ -2892,15 +2960,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(appMenuItem)
 
         let appMenu = NSMenu()
-        appMenu.addItem(makeMenuItem("About SequoiaGuard", action: #selector(showAbout)))
-        appMenu.addItem(makeMenuItem("Check for SequoiaGuard Updates & CVEs…", action: #selector(checkSelfUpdates), key: "u"))
+        appMenu.addItem(makeMenuItem("About Xguard", action: #selector(showAbout)))
+        appMenu.addItem(makeMenuItem("Check for Xguard Updates & CVEs…", action: #selector(checkSelfUpdates), key: "u"))
         appMenu.addItem(makeMenuItem("Configure Private GitHub Repo & Token…", action: #selector(configureSelfUpdateRepo)))
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(makeMenuItem("Open Dashboard", action: #selector(openDashboard)))
         appMenu.addItem(makeMenuItem("Scan Installed Apps", action: #selector(refreshUpdates), key: "r"))
         appMenu.addItem(makeMenuItem("View Update Log…", action: #selector(openUpdateLog), key: "l"))
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(NSMenuItem(title: "Quit SequoiaGuard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "Quit Xguard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
 
         let windowMenuItem = NSMenuItem()
@@ -2933,16 +3001,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let symbolName = vm.isUpdating || vm.isScanning
                     ? "arrow.triangle.2.circlepath"
                     : (outdated.isEmpty ? "checkmark.shield" : "arrow.down.circle.fill")
-                button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SequoiaGuard")
+                button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Xguard")
             }
             button.title = outdated.isEmpty ? "" : " \(outdated.count)"
-            button.toolTip = "SequoiaGuard — \(vm.statusMessage)"
+            button.toolTip = "Xguard — \(vm.statusMessage)"
         }
 
         let menu = NSMenu()
         menu.autoenablesItems = false
         let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
-        let header = NSMenuItem(title: "SequoiaGuard v\(appVer)", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: "Xguard v\(appVer)", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
@@ -2987,12 +3055,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(updateAllItem)
 
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(makeMenuItem("Check SequoiaGuard Updates & CVEs…", action: #selector(checkSelfUpdates)))
+        menu.addItem(makeMenuItem("Check Xguard Updates & CVEs…", action: #selector(checkSelfUpdates)))
         menu.addItem(makeMenuItem("Open Dashboard", action: #selector(openDashboard)))
         menu.addItem(makeMenuItem("View Update Log...", action: #selector(openUpdateLog)))
         menu.addItem(makeMenuItem(vm.isNightMode ? "Switch to Day Mode" : "Switch to Night Mode", action: #selector(toggleTheme)))
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "Quit SequoiaGuard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "Quit Xguard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
         item.menu = menu
     }
@@ -3116,8 +3184,8 @@ app.run()
 EOF_SWIFT
 
 echo "Compiling Universal SwiftUI GUI for arm64 and x86_64..."
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 "$WORK_DIR/main.swift" -o "$WORK_DIR/$APP_NAME-arm64"
-swiftc -O -swift-version 5 -target x86_64-apple-macos14.0 "$WORK_DIR/main.swift" -o "$WORK_DIR/$APP_NAME-x86_64"
+swiftc -Onone -swift-version 5 -target arm64-apple-macos14.0 "$WORK_DIR/main.swift" -o "$WORK_DIR/$APP_NAME-arm64"
+swiftc -Onone -swift-version 5 -target x86_64-apple-macos14.0 "$WORK_DIR/main.swift" -o "$WORK_DIR/$APP_NAME-x86_64"
 lipo -create -output "$APP_DIR/Contents/MacOS/$APP_NAME" "$WORK_DIR/$APP_NAME-arm64" "$WORK_DIR/$APP_NAME-x86_64"
 chmod +x "$APP_DIR/Contents/MacOS/$APP_NAME"
 
@@ -3680,6 +3748,8 @@ cat <<EOF_INFO > "$APP_DIR/Contents/Info.plist"
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleDisplayName</key>
+  <string>$APP_NAME</string>
   <key>CFBundleExecutable</key>
   <string>$APP_NAME</string>
   <key>CFBundleIconFile</key>
@@ -3709,7 +3779,7 @@ EOF_INFO
 
 cat <<'EOF_SCRIPT' > "$APP_DIR/Contents/Resources/sequoia-autoupdate.sh"
 #!/bin/zsh
-# SequoiaGuard Automated Dependency Updater for macOS Sequoia (15.x)
+# Xguard Automated Dependency Updater for macOS Sequoia (15.x)
 # Generated for Universal (Apple Silicon arm64 + Intel x86_64) macOS launchd execution
 set -uo pipefail
 
@@ -3881,7 +3951,7 @@ for app_dir in /Applications/*.app(N) "$HOME"/Applications/*.app(N); do
   [[ "$feed" == https://* ]] || continue
   cur_ver=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist" 2>/dev/null || /usr/bin/plutil -extract CFBundleVersion raw "$plist" 2>/dev/null || echo "0")
   xml_tmp=$(mktemp /tmp/sg-feed.XXXXXX)
-  if ! /usr/bin/curl -fsSL --max-time 10 -A "SequoiaGuard/1.0" "$feed" -o "$xml_tmp" 2>/dev/null; then
+  if ! /usr/bin/curl -fsSL --max-time 10 -A "Xguard/1.0" "$feed" -o "$xml_tmp" 2>/dev/null; then
     rm -f "$xml_tmp"
     continue
   fi
@@ -3960,7 +4030,7 @@ fi
 
 log "Completed maintenance cycle. Packages updated: $UPDATED_COUNT"
 if [[ "$UPDATED_COUNT" -gt 0 ]]; then
-  notify_macos "SequoiaGuard" "Updated $UPDATED_COUNT third-party dependencies on macOS Sequoia."
+  notify_macos "Xguard" "Updated $UPDATED_COUNT third-party dependencies on macOS Sequoia."
 fi
 EOF_SCRIPT
 chmod +x "$APP_DIR/Contents/Resources/sequoia-autoupdate.sh"
@@ -4008,10 +4078,17 @@ EOF_PLIST
 # Ad-hoc sign the .app bundle so macOS Sequoia Gatekeeper accepts local execution
 codesign --force --deep --sign - "$APP_DIR"
 
-# 3. Postinstall script to configure LaunchAgent for the active console user
+# 3. Postinstall script to configure LaunchAgent & remove legacy SequoiaGuard.app
 cat <<'EOF_POST' > "$PKG_SCRIPTS/postinstall"
 #!/bin/zsh
 set -euo pipefail
+
+# Clean up legacy SequoiaGuard.app bundle if upgrading from earlier name
+if [[ -d "/Applications/SequoiaGuard.app" ]]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "/Applications/SequoiaGuard.app" >/dev/null 2>&1 || true
+  rm -rf "/Applications/SequoiaGuard.app"
+fi
+
 CONSOLE_USER="$(stat -f%Su /dev/console)"
 if [[ -z "$CONSOLE_USER" || "$CONSOLE_USER" == "loginwindow" || "$CONSOLE_USER" == "root" ]]; then
   echo "No active GUI user session; skipping per-user LaunchAgent bootstrap."
@@ -4021,10 +4098,10 @@ USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory | awk '{print 
 USER_UID="$(id -u "$CONSOLE_USER")"
 
 mkdir -p "$USER_HOME/.local/bin" "$USER_HOME/Library/LaunchAgents" "$USER_HOME/Library/Logs"
-cp "/Applications/SequoiaGuard.app/Contents/Resources/sequoia-autoupdate.sh" "$USER_HOME/.local/bin/sequoia-autoupdate.sh"
+cp "/Applications/Xguard.app/Contents/Resources/sequoia-autoupdate.sh" "$USER_HOME/.local/bin/sequoia-autoupdate.sh"
 chmod +x "$USER_HOME/.local/bin/sequoia-autoupdate.sh"
 
-sed "s|/Users/YOUR_USERNAME|$USER_HOME|g" "/Applications/SequoiaGuard.app/Contents/Resources/com.sequoia.depguard.plist" > "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
+sed "s|/Users/YOUR_USERNAME|$USER_HOME|g" "/Applications/Xguard.app/Contents/Resources/com.sequoia.depguard.plist" > "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
 chown -R "$CONSOLE_USER":staff "$USER_HOME/.local/bin/sequoia-autoupdate.sh" "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
 
 launchctl bootout "gui/$USER_UID/com.sequoia.depguard" 2>/dev/null || true
@@ -4039,16 +4116,13 @@ pkgbuild \
   --scripts "$PKG_SCRIPTS" \
   --identifier "$BUNDLE_ID" \
   --version "$VERSION" \
-  "$WORK_DIR/SequoiaGuard-component.pkg"
+  "$WORK_DIR/Xguard-component.pkg"
 
 mkdir -p "$(dirname "$OUT_PKG")"
 productbuild \
-  --package "$WORK_DIR/SequoiaGuard-component.pkg" \
+  --package "$WORK_DIR/Xguard-component.pkg" \
   "$OUT_PKG"
 
-ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$OUT_APP_ZIP"
-
 echo ""
-echo "Built Universal .app archive: $OUT_APP_ZIP"
 echo "Built Universal installer package: $OUT_PKG"
-echo "Unzip SequoiaGuard-Universal-App.zip for direct drag-to-Applications use, or run SequoiaGuard-Universal.pkg to also configure scheduled LaunchAgent updates."
+echo "Run Xguard-Universal.pkg to install /Applications/Xguard.app and configure scheduled LaunchAgent updates."
