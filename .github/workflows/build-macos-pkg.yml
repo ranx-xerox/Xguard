@@ -1,6 +1,6 @@
 # Save as: .github/workflows/build-macos-pkg.yml in ranx-xerox/Xguard
-# Place build-sequoiaguard-universal.command in your repo root (chmod +x)
-name: Build SequoiaGuard Universal macOS App & PKG
+# Place build-xguard-universal.command in your repo root (chmod +x)
+name: Build Xguard Universal macOS PKG
 
 on:
   workflow_dispatch:
@@ -16,45 +16,47 @@ on:
   push:
     branches: [main]
     paths:
-      - "build-sequoiaguard-universal.command"
+      - "build-xguard-universal.command"
       - "AppIcon.icns"
       - "AppIcon.png"
       - "icon.png"
       - ".github/workflows/build-macos-pkg.yml"
 
+concurrency:
+  group: build-xguard-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-universal-pkg:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
-      - name: Build Universal .app and .pkg (arm64 + x86_64)
+      - name: Build Xguard Universal .pkg (arm64 + x86_64)
         env:
           SEQUOIA_BUILD_VERSION: 1.0.${{ github.run_number }}
           SEQUOIA_BUILD_NUMBER: ${{ github.run_number }}
         run: |
-          chmod +x ./build-sequoiaguard-universal.command
-          zsh ./build-sequoiaguard-universal.command
-          ls -lh "$HOME/Desktop/SequoiaGuard-Universal.pkg" "$HOME/Desktop/SequoiaGuard-Universal-App.zip"
+          chmod +x ./build-xguard-universal.command
+          zsh ./build-xguard-universal.command
+          ls -lh "$HOME/Desktop/Xguard-Universal.pkg"
           mkdir -p dist-artifacts
-          cp "$HOME/Desktop/SequoiaGuard-Universal.pkg" dist-artifacts/
-          cp "$HOME/Desktop/SequoiaGuard-Universal-App.zip" dist-artifacts/
+          cp "$HOME/Desktop/Xguard-Universal.pkg" dist-artifacts/
 
       - name: Verify Universal Mach-O architectures
         run: |
-          pkgutil --expand-full dist-artifacts/SequoiaGuard-Universal.pkg /tmp/pkg-check
-          lipo -archs /tmp/pkg-check/SequoiaGuard-component.pkg/Payload/Applications/SequoiaGuard.app/Contents/MacOS/SequoiaGuard
+          pkgutil --expand-full dist-artifacts/Xguard-Universal.pkg /tmp/pkg-check
+          lipo -archs /tmp/pkg-check/Xguard-component.pkg/Payload/Applications/Xguard.app/Contents/MacOS/Xguard
 
-      - name: Upload SequoiaGuard.app & .pkg Artifacts
-        uses: actions/upload-artifact@v6
+      - name: Upload Xguard-Universal.pkg Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: SequoiaGuard-Universal-macOS-Sequoia
-          path: |
-            dist-artifacts/SequoiaGuard-Universal.pkg
-            dist-artifacts/SequoiaGuard-Universal-App.zip
+          name: Xguard-Universal-macOS-Sequoia
+          path: dist-artifacts/Xguard-Universal.pkg
           retention-days: 30
 
       - name: Publish Private GitHub Release
@@ -64,7 +66,7 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist-artifacts/SequoiaGuard-Universal-App.zip dist-artifacts/SequoiaGuard-Universal.pkg --clobber
+            gh release upload "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg --clobber
           else
-            gh release create "$RELEASE_TAG" dist-artifacts/SequoiaGuard-Universal-App.zip dist-artifacts/SequoiaGuard-Universal.pkg --target "$TARGET_SHA" --title "SequoiaGuard $RELEASE_TAG" --notes "Universal (arm64 + x86_64) macOS Sequoia build #${{ github.run_number }}."
+            gh release create "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg --target "$TARGET_SHA" --title "Xguard $RELEASE_TAG" --notes "Universal (arm64 + x86_64) macOS Sequoia build #${{ github.run_number }}."
           fi
