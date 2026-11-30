@@ -3269,7 +3269,7 @@ struct DashboardView: View {
                             .foregroundStyle(readyApps.isEmpty ? .green : .blue)
                         Text(readyApps.isEmpty
                             ? "All managed third-party applications are up to date."
-                            : "\(readyApps.count) Mac app update(s) ready in Dependencies.")
+                            : "\(readyApps.count) Mac app update(s) ready in Apps.")
                             .font(.subheadline)
                         Spacer()
                         if !readyApps.isEmpty {
@@ -3537,7 +3537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "Xguard — macOS Dependency Updater"
+        win.title = "Xguard — macOS App & Package Updater"
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = hosting
@@ -4417,7 +4417,7 @@ EOF_INFO
 
 cat <<'EOF_SCRIPT' > "$APP_DIR/Contents/Resources/sequoia-autoupdate.sh"
 #!/bin/zsh
-# Xguard Automated Dependency Updater for macOS Sequoia (15.x)
+# Xguard Automated App & Package Updater for macOS
 # Generated for Universal (Apple Silicon arm64 + Intel x86_64) macOS launchd execution
 set -uo pipefail
 
@@ -4449,7 +4449,7 @@ fi
 echo $$ > "$LOCK_FILE"
 trap 'rm -f "$LOCK_FILE"' EXIT
 
-# Battery protection for MacBooks on macOS Sequoia
+# Battery protection for MacBooks on macOS
 if pmset -g batt | grep -q "Battery Power"; then
   log "Running on battery power; deferring upgrades until AC power is connected."
   exit 0
@@ -4463,7 +4463,9 @@ fi
 
 UPDATED_COUNT=0
 SECURITY_ALERT=0
-log "Starting macOS Sequoia dependency maintenance cycle..."
+HOST_OS_VER=$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "macOS")
+HOST_ARCH=$(uname -m)
+log "Starting Xguard update cycle (macOS ${HOST_OS_VER} · ${HOST_ARCH})..."
 
 # Keep system awake only while active upgrades execute
 caffeinate -is -w $$ &
@@ -4666,9 +4668,9 @@ if command -v mas >/dev/null 2>&1; then
   fi
 fi
 
-log "Completed maintenance cycle. Packages updated: $UPDATED_COUNT"
+log "Completed Xguard update cycle. Apps & packages updated: $UPDATED_COUNT"
 if [[ "$UPDATED_COUNT" -gt 0 ]]; then
-  notify_macos "Xguard" "Updated $UPDATED_COUNT third-party dependencies on macOS Sequoia."
+  notify_macos "Xguard" "Updated $UPDATED_COUNT app(s)/package(s) on macOS ${HOST_OS_VER:-macOS}."
 fi
 EOF_SCRIPT
 chmod +x "$APP_DIR/Contents/Resources/sequoia-autoupdate.sh"
