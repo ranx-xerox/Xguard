@@ -463,8 +463,9 @@ enum DepItemCompare {
 
 enum CubeFace: Int, Equatable {
     case main = 0
-    case updates = 1
-    case about = 2
+    case snapshots = 1
+    case updates = 2
+    case about = 3
 }
 
 struct SelfUpdateAuditRow: Identifiable {
@@ -472,6 +473,18 @@ struct SelfUpdateAuditRow: Identifiable {
     let label: String
     let detail: String
     let isWarning: Bool
+}
+
+struct ApfsSnapshotItem: Identifiable {
+    let id: String
+    let name: String
+    let volume: String
+    let diskId: String?
+    let xid: String?
+    let purgeable: String?
+    let dateLabel: String
+    let isTimeMachine: Bool
+    let isProtectedOS: Bool
 }
 
 final class UpdaterViewModel: ObservableObject {
@@ -496,6 +509,19 @@ final class UpdaterViewModel: ObservableObject {
     @Published var pendingReleaseUseAuth: Bool = false
     @Published var pendingReleasePage: String = ""
     @Published var pendingNeedsToken: Bool = false
+    @Published var firewallEnabled: Bool? = nil
+    @Published var firewallDetail: String = "Checking macOS Firewall..."
+    @Published var gatekeeperEnabled: Bool? = nil
+    @Published var gatekeeperDetail: String = "Checking Gatekeeper..."
+    @Published var xprotectEnabled: Bool? = nil
+    @Published var xprotectDetail: String = "Checking XProtect..."
+    @Published var showHiddenFinderFiles: Bool = false
+    @Published var isTogglingHiddenFiles: Bool = false
+    @Published var apfsSnapshots: [ApfsSnapshotItem] = []
+    @Published var isLoadingSnapshots: Bool = false
+    @Published var isDeletingSnapshot: Bool = false
+    @Published var deletingSnapshotId: String? = nil
+    @Published var apfsStatusNote: String? = nil
 
     private let includeHomebrew = false
     private let includeMas = true
@@ -589,6 +615,8 @@ final class UpdaterViewModel: ObservableObject {
         guard activeCubeFace != resolved else {
             if resolved == .updates && selfUpdateRows.isEmpty && !isCheckingSelfUpdate {
                 checkSelfUpdatesAndSecurity()
+            } else if resolved == .snapshots && !isLoadingSnapshots {
+                loadApfsSnapshots()
             }
             return
         }
@@ -608,6 +636,8 @@ final class UpdaterViewModel: ObservableObject {
             }
             if resolved == .updates && self.selfUpdateRows.isEmpty && !self.isCheckingSelfUpdate {
                 self.checkSelfUpdatesAndSecurity()
+            } else if resolved == .snapshots && !self.isLoadingSnapshots {
+                self.loadApfsSnapshots()
             }
         }
     }
@@ -1391,6 +1421,7 @@ final class UpdaterViewModel: ObservableObject {
     func scanDependencies(forceRefresh: Bool = true) {
         guard !isScanning && !isUpdating else { return }
         isScanning = true
+        refreshSystemIndicators()
         if forceRefresh {
             clearAllCaches()
             statusMessage = "Cache cleared — scanning non-Apple apps & fresh update feeds..."
@@ -2609,6 +2640,361 @@ final class UpdaterViewModel: ObservableObject {
         installSelfUpdate(downloadUrl: dlUrl, newVersion: ver, usePrivateAuth: pendingReleaseUseAuth, isPkg: pendingReleaseIsPkg)
     }
 
+    func refreshSystemIndicators() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+
+            // 1. Native macOS Firewall (socketfilterfw + com.apple.alf)
+            let fwRes = self.runShell("/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null || true")
+            let fwOut = fwRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fwLower = fwOut.lowercased()
+            let alfRes = self.runShell("/usr/bin/defaults read /Library/Preferences/com.apple.alf globalstate 2>/dev/null || true")
+            let alfVal = alfRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fwOn = fwLower.contains("enabled") || fwLower.contains("state = 1") || fwLower.contains("state = 2") || alfVal == "1" || alfVal == "2"
+            let fwDetail: String
+            if fwOn {
+                if fwLower.contains("state = 2") || alfVal == "2" {
+                    fwDetail = "macOS Firewall is ON (Block all incoming connections)"
+                } else {
+                    fwDetail = fwOut.isEmpty ? "macOS Firewall is ON (State = 1)" : "macOS Firewall: \(fwOut)"
+                }
+            } else {
+                fwDetail = "macOS Firewall is OFF — enable in System Settings → Network → Firewall"
+            }
+
+            // 2. Gatekeeper (spctl --status)
+            let gkRes = self.runShell("/usr/sbin/spctl --status 2>&1 || true")
+            let gkCombined = (gkRes.stdout + " " + gkRes.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+            let gkLower = gkCombined.lowercased()
+            let gkOn = gkLower.contains("assessments enabled")
+            let gkDetail = gkOn
+                ? "Gatekeeper is ACTIVE (assessments enabled)"
+                : "Gatekeeper is OFF (\(gkCombined.isEmpty ? "assessments disabled" : gkCombined))"
+
+            // 3. XProtect + automatic Security Responses & System Data Files
+            let xpBundleInfo = "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"
+            let xpAppInfo = "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/Info.plist"
+            let fm = FileManager.default
+            var xpVer = ""
+            if let dict = NSDictionary(contentsOfFile: xpBundleInfo) as? [String: Any],
+               let v = dict["CFBundleShortVersionString"] as? String {
+                xpVer = v
+            } else if let dict = NSDictionary(contentsOfFile: xpAppInfo) as? [String: Any],
+                      let v = dict["CFBundleShortVersionString"] as? String {
+                xpVer = v
+            }
+            let xpPresent = !xpVer.isEmpty || fm.fileExists(atPath: "/Library/Apple/System/Library/CoreServices/XProtect.bundle") || fm.fileExists(atPath: "/Library/Apple/System/Library/CoreServices/XProtect.app")
+            let cfgData = self.runShell("/usr/bin/defaults read /Library/Preferences/com.apple.SoftwareUpdate ConfigDataInstall 2>/dev/null || echo 1").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let critData = self.runShell("/usr/bin/defaults read /Library/Preferences/com.apple.SoftwareUpdate CriticalUpdateInstall 2>/dev/null || echo 1").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let autoSecOn = cfgData != "0" && critData != "0"
+            let xpOn = xpPresent && autoSecOn
+            let xpDetail: String
+            if !xpPresent {
+                xpDetail = "XProtect bundle not found"
+            } else if !autoSecOn {
+                xpDetail = "XProtect \(xpVer) installed, but automatic Security Data updates are disabled"
+            } else {
+                xpDetail = xpVer.isEmpty ? "XProtect is ACTIVE (auto security updates enabled)" : "XProtect v\(xpVer) ACTIVE (auto security updates enabled)"
+            }
+
+            // 4. Finder AppleShowAllFiles
+            let hiddenRes = self.runShell("/usr/bin/defaults read com.apple.finder AppleShowAllFiles 2>/dev/null || true")
+            let hiddenVal = hiddenRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let hiddenOn = (hiddenVal == "1" || hiddenVal == "yes" || hiddenVal == "true")
+
+            DispatchQueue.main.async {
+                self.firewallEnabled = fwOn
+                self.firewallDetail = fwDetail
+                self.gatekeeperEnabled = gkOn
+                self.gatekeeperDetail = gkDetail
+                self.xprotectEnabled = xpOn
+                self.xprotectDetail = xpDetail
+                if !self.isTogglingHiddenFiles {
+                    self.showHiddenFinderFiles = hiddenOn
+                }
+            }
+        }
+    }
+
+    func setShowHiddenFinderFiles(_ enabled: Bool) {
+        guard !isTogglingHiddenFiles else { return }
+        isTogglingHiddenFiles = true
+        showHiddenFinderFiles = enabled
+        let boolStr = enabled ? "true" : "false"
+        statusMessage = (enabled ? "Showing" : "Hiding") + " hidden folders & restarting Finder..."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let res = self.runShell("/usr/bin/defaults write com.apple.finder AppleShowAllFiles -bool \(boolStr) && /usr/bin/killall Finder")
+            DispatchQueue.main.async {
+                self.isTogglingHiddenFiles = false
+                if res.status == 0 {
+                    self.statusMessage = enabled
+                        ? "Hidden folders enabled in Finder (Finder restarted)."
+                        : "Hidden folders hidden in Finder (Finder restarted)."
+                    self.logOutput += "\n[Finder] AppleShowAllFiles=\(boolStr) + killall Finder\n"
+                } else {
+                    self.refreshSystemIndicators()
+                    self.statusMessage = "Failed to toggle Finder hidden folders: \(res.stderr)"
+                }
+            }
+        }
+    }
+
+    private func extractTmDate(from name: String) -> String? {
+        guard name.hasPrefix("com.apple.TimeMachine.") else { return nil }
+        var rest = String(name.dropFirst("com.apple.TimeMachine.".count))
+        if rest.hasSuffix(".local") {
+            rest = String(rest.dropLast(".local".count))
+        }
+        return rest.isEmpty ? nil : rest
+    }
+
+    func loadApfsSnapshots() {
+        guard !isLoadingSnapshots else { return }
+        isLoadingSnapshots = true
+        apfsStatusNote = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var byName: [String: ApfsSnapshotItem] = [:]
+            var orderedNames: [String] = []
+
+            let targets = ["/System/Volumes/Data", "/"]
+            for vol in targets {
+                let res = self.runShell("/usr/sbin/diskutil apfs listSnapshots " + self.shellEscape(vol) + " 2>/dev/null || true")
+                var currentDisk: String? = nil
+                var curName: String? = nil
+                var curXid: String? = nil
+                var curPurge: String? = nil
+
+                func flushSnapshot() {
+                    guard let name = curName, !name.isEmpty else { return }
+                    let tmDate = self.extractTmDate(from: name)
+                    let isTM = tmDate != nil
+                    let isProt = name.hasPrefix("com.apple.os.update-")
+                    let dateLbl = tmDate ?? (curXid.map { "XID \($0)" } ?? "Local APFS")
+                    if let existing = byName[name] {
+                        if existing.diskId == nil && currentDisk != nil {
+                            byName[name] = ApfsSnapshotItem(
+                                id: vol + "|" + name,
+                                name: name,
+                                volume: vol,
+                                diskId: currentDisk,
+                                xid: curXid ?? existing.xid,
+                                purgeable: curPurge ?? existing.purgeable,
+                                dateLabel: dateLbl,
+                                isTimeMachine: isTM,
+                                isProtectedOS: isProt
+                            )
+                        }
+                    } else {
+                        orderedNames.append(name)
+                        byName[name] = ApfsSnapshotItem(
+                            id: vol + "|" + name,
+                            name: name,
+                            volume: vol,
+                            diskId: currentDisk,
+                            xid: curXid,
+                            purgeable: curPurge,
+                            dateLabel: dateLbl,
+                            isTimeMachine: isTM,
+                            isProtectedOS: isProt
+                        )
+                    }
+                    curName = nil
+                    curXid = nil
+                    curPurge = nil
+                }
+
+                for rawLine in res.stdout.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if line.hasPrefix("Snapshots for ") {
+                        flushSnapshot()
+                        let after = String(line.dropFirst("Snapshots for ".count))
+                        currentDisk = after.split(separator: " ").first.map(String.init)
+                    } else if line.hasPrefix("+--") {
+                        flushSnapshot()
+                    } else if line.contains("Name:") {
+                        let val = line.components(separatedBy: "Name:").last?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        curName = val
+                    } else if line.contains("XID:") {
+                        curXid = line.components(separatedBy: "XID:").last?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else if line.contains("Purgeable:") {
+                        curPurge = line.components(separatedBy: "Purgeable:").last?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+                flushSnapshot()
+            }
+
+            // Fallback / supplement via tmutil listlocalsnapshots
+            for vol in targets {
+                let tmRes = self.runShell("/usr/bin/tmutil listlocalsnapshots " + self.shellEscape(vol) + " 2>/dev/null || true")
+                for rawLine in tmRes.stdout.components(separatedBy: .newlines) {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("com.apple.") else { continue }
+                    if byName[trimmed] == nil {
+                        let tmDate = self.extractTmDate(from: trimmed)
+                        orderedNames.append(trimmed)
+                        byName[trimmed] = ApfsSnapshotItem(
+                            id: vol + "|" + trimmed,
+                            name: trimmed,
+                            volume: vol,
+                            diskId: nil,
+                            xid: nil,
+                            purgeable: "Yes",
+                            dateLabel: tmDate ?? "Local APFS",
+                            isTimeMachine: tmDate != nil,
+                            isProtectedOS: trimmed.hasPrefix("com.apple.os.update-")
+                        )
+                    }
+                }
+            }
+
+            let list = orderedNames.compactMap { byName[$0] }.sorted { a, b in
+                if a.isProtectedOS != b.isProtectedOS { return !a.isProtectedOS }
+                return a.name > b.name
+            }
+
+            DispatchQueue.main.async {
+                self.apfsSnapshots = list
+                self.isLoadingSnapshots = false
+                let deletableCount = list.filter { !$0.isProtectedOS }.count
+                self.apfsStatusNote = list.isEmpty
+                    ? "No APFS local snapshots found."
+                    : "Found \(list.count) APFS snapshot(s) (\(deletableCount) user/Time Machine deletable)."
+            }
+        }
+    }
+
+    private func buildSnapshotDeleteCommand(_ item: ApfsSnapshotItem) -> String? {
+        guard !item.isProtectedOS else { return nil }
+        if item.isTimeMachine, let tmDate = extractTmDate(from: item.name) {
+            return "/usr/bin/tmutil deletelocalsnapshots " + shellEscape(tmDate)
+        }
+        if let disk = item.diskId, !disk.isEmpty {
+            return "/usr/sbin/diskutil apfs deleteSnapshot " + shellEscape(disk) + " -name " + shellEscape(item.name)
+        }
+        return "/usr/sbin/diskutil apfs deleteSnapshot /System/Volumes/Data -name " + shellEscape(item.name)
+    }
+
+    func deleteApfsSnapshot(_ item: ApfsSnapshotItem) {
+        guard !isDeletingSnapshot && !item.isProtectedOS else { return }
+        isDeletingSnapshot = true
+        deletingSnapshotId = item.id
+        apfsStatusNote = "Deleting snapshot \(item.name)..."
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var ok = false
+            var errMsg = ""
+
+            if item.isTimeMachine, let tmDate = self.extractTmDate(from: item.name) {
+                let direct = self.runShell("/usr/bin/tmutil deletelocalsnapshots " + self.shellEscape(tmDate) + " 2>&1")
+                if direct.status == 0 {
+                    ok = true
+                } else {
+                    errMsg = (direct.stdout + " " + direct.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+
+            if !ok, let cmd = self.buildSnapshotDeleteCommand(item) {
+                let escaped = cmd
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                let appleScript = "do shell script \"" + escaped + "\" with administrator privileges"
+                let osaProc = Process()
+                osaProc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                osaProc.arguments = ["-e", appleScript]
+                do {
+                    try osaProc.run()
+                    osaProc.waitUntilExit()
+                    ok = (osaProc.terminationStatus == 0)
+                    if !ok { errMsg = "Admin authorization cancelled or failed." }
+                } catch {
+                    errMsg = error.localizedDescription
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.isDeletingSnapshot = false
+                self.deletingSnapshotId = nil
+                if ok {
+                    self.apfsStatusNote = "Deleted snapshot \(item.name)."
+                    self.logOutput += "\n[APFS] Deleted snapshot: \(item.name)\n"
+                } else {
+                    self.apfsStatusNote = errMsg.isEmpty ? "Could not delete \(item.name)." : errMsg
+                    self.logOutput += "\n[APFS] Failed deleting \(item.name): \(self.apfsStatusNote ?? "")\n"
+                }
+                self.loadApfsSnapshots()
+            }
+        }
+    }
+
+    func deleteAllApfsSnapshots() {
+        let targets = apfsSnapshots.filter { !$0.isProtectedOS }
+        guard !isDeletingSnapshot && !targets.isEmpty else { return }
+        isDeletingSnapshot = true
+        apfsStatusNote = "Deleting \(targets.count) APFS local snapshot(s)..."
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var directDeleted = 0
+            var needsAdmin: [ApfsSnapshotItem] = []
+
+            for snap in targets {
+                if snap.isTimeMachine, let tmDate = self.extractTmDate(from: snap.name) {
+                    let res = self.runShell("/usr/bin/tmutil deletelocalsnapshots " + self.shellEscape(tmDate) + " >/dev/null 2>&1")
+                    if res.status == 0 {
+                        directDeleted += 1
+                    } else {
+                        needsAdmin.append(snap)
+                    }
+                } else {
+                    needsAdmin.append(snap)
+                }
+            }
+
+            var adminDeleted = 0
+            var adminErr = ""
+            if !needsAdmin.isEmpty {
+                let cmds = needsAdmin.compactMap { self.buildSnapshotDeleteCommand($0) }
+                if !cmds.isEmpty {
+                    let joined = cmds.joined(separator: " ; ")
+                    let escaped = joined
+                        .replacingOccurrences(of: "\\", with: "\\\\")
+                        .replacingOccurrences(of: "\"", with: "\\\"")
+                    let appleScript = "do shell script \"" + escaped + "\" with administrator privileges"
+                    let osaProc = Process()
+                    osaProc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                    osaProc.arguments = ["-e", appleScript]
+                    do {
+                        try osaProc.run()
+                        osaProc.waitUntilExit()
+                        if osaProc.terminationStatus == 0 {
+                            adminDeleted = cmds.count
+                        } else {
+                            adminErr = "Admin authorization cancelled or failed."
+                        }
+                    } catch {
+                        adminErr = error.localizedDescription
+                    }
+                }
+            }
+
+            let totalDeleted = directDeleted + adminDeleted
+            DispatchQueue.main.async {
+                self.isDeletingSnapshot = false
+                self.deletingSnapshotId = nil
+                if !adminErr.isEmpty && totalDeleted == 0 {
+                    self.apfsStatusNote = adminErr
+                } else {
+                    self.apfsStatusNote = "Deleted \(totalDeleted)/\(targets.count) APFS local snapshot(s)."
+                }
+                self.logOutput += "\n[APFS] Deleted \(totalDeleted)/\(targets.count) local snapshot(s).\n"
+                self.loadApfsSnapshots()
+            }
+        }
+    }
+
     func checkSelfUpdatesAndSecurity() {
         guard !isCheckingSelfUpdate else { return }
         isCheckingSelfUpdate = true
@@ -3371,16 +3757,190 @@ struct DashboardView: View {
         }
     }
 
+    @ViewBuilder
+    private func securityLedBadge(label: String, isActive: Bool?, detail: String, action: @escaping () -> Void) -> some View {
+        let dotColor: Color = isActive == true ? .green : (isActive == false ? .red : .gray)
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
+                    .shadow(color: dotColor.opacity(isActive == nil ? 0 : 0.65), radius: 3)
+                Text(label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(vm.isNightMode ? Color.white.opacity(0.86) : Color.primary.opacity(0.78))
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(vm.isNightMode ? Color.white.opacity(0.07) : Color.black.opacity(0.055))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(dividerColor.opacity(0.6), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .help(detail)
+    }
+
+    private var snapshotsCubeFace: some View {
+        let deletable = vm.apfsSnapshots.filter { !$0.isProtectedOS }
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Button {
+                        vm.showCubeFace(.main)
+                    } label: {
+                        Label("Apps", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("APFS Local Snapshots")
+                            .font(.headline)
+                        Text(vm.apfsStatusNote ?? "Inspect and reclaim disk space from local Time Machine & APFS snapshots.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+
+                    Button {
+                        vm.loadApfsSnapshots()
+                    } label: {
+                        Label(vm.isLoadingSnapshots ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot)
+
+                    Button {
+                        let confirm = NSAlert()
+                        confirm.alertStyle = .warning
+                        confirm.messageText = "Delete \(deletable.count) APFS Local Snapshot(s)?"
+                        confirm.informativeText = "This deletes all non-sealed local Time Machine and APFS snapshots on your Mac to free purgeable space (sealed macOS system boot snapshots remain untouched)."
+                        confirm.addButton(withTitle: "Delete All")
+                        confirm.addButton(withTitle: "Cancel")
+                        if confirm.runModal() == .alertFirstButtonReturn {
+                            vm.deleteAllApfsSnapshots()
+                        }
+                    } label: {
+                        Label(vm.isDeletingSnapshot ? "Deleting..." : "Delete All (\(deletable.count))", systemImage: "trash")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot || deletable.isEmpty)
+                }
+
+                if vm.isLoadingSnapshots && vm.apfsSnapshots.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Listing APFS snapshots on / and /System/Volumes/Data...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 36)
+                } else if vm.apfsSnapshots.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "internaldrive")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.secondary)
+                        Text("No APFS Local Snapshots Found")
+                            .font(.headline)
+                        Text("Your APFS volumes currently have zero local snapshots consuming space.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(28)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(vm.apfsSnapshots.enumerated()), id: \.element.id) { idx, snap in
+                            HStack(spacing: 12) {
+                                Image(systemName: snap.isProtectedOS ? "lock.shield.fill" : "clock.arrow.circlepath")
+                                    .foregroundStyle(snap.isProtectedOS ? .secondary : .blue)
+                                    .frame(width: 22)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(snap.name)
+                                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    let metaParts = [
+                                        snap.volume,
+                                        snap.diskId,
+                                        snap.xid.map { "XID \($0)" },
+                                        snap.purgeable.map { "Purgeable: \($0)" }
+                                    ].compactMap { $0 }
+                                    Text(metaParts.joined(separator: " · "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+
+                                Text(snap.dateLabel)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+
+                                if snap.isProtectedOS {
+                                    Text("Sealed OS")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.14)))
+                                        .help("Active macOS Sealed System Snapshot (SIP-protected by Apple)")
+                                } else {
+                                    Button(vm.deletingSnapshotId == snap.id ? "Deleting..." : "Delete") {
+                                        let confirm = NSAlert()
+                                        confirm.alertStyle = .warning
+                                        confirm.messageText = "Delete APFS Snapshot?"
+                                        confirm.informativeText = "Delete \(snap.name) from \(snap.diskId ?? snap.volume)?"
+                                        confirm.addButton(withTitle: "Delete")
+                                        confirm.addButton(withTitle: "Cancel")
+                                        if confirm.runModal() == .alertFirstButtonReturn {
+                                            vm.deleteApfsSnapshot(snap)
+                                        }
+                                    }
+                                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                                    .disabled(vm.isDeletingSnapshot)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            if idx < vm.apfsSnapshots.count - 1 {
+                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+                            }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                }
+            }
+            .padding(20)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
-                   let headerIcon = NSImage(contentsOfFile: iconPath) {
-                    Image(nsImage: headerIcon)
-                        .resizable()
-                        .frame(width: 32, height: 32)
-                }
-                VStack(alignment: .leading, spacing: 2) {
+            VStack(spacing: 10) {
+                VStack(spacing: 5) {
+                    if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
+                       let headerIcon = NSImage(contentsOfFile: iconPath) {
+                        Image(nsImage: headerIcon)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 68, height: 56)
+                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.16), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+                    }
                     Text("Xguard")
                         .font(.title2.bold())
                     Text(vm.statusMessage)
@@ -3389,65 +3949,104 @@ struct DashboardView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                Spacer(minLength: 8)
 
-                Button {
-                    vm.showCubeFace(.updates, toggleIfSame: true)
-                } label: {
-                    Label(vm.pendingReleaseVer != nil ? "Update!" : "Updates", systemImage: "shield.lefthalf.filled")
+                HStack(spacing: 10) {
+                    securityLedBadge(label: "Firewall", isActive: vm.firewallEnabled, detail: vm.firewallDetail) {
+                        if let u = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall") {
+                            NSWorkspace.shared.open(u)
+                        }
+                    }
+                    securityLedBadge(label: "Gatekeeper", isActive: vm.gatekeeperEnabled, detail: vm.gatekeeperDetail) {
+                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
+                            NSWorkspace.shared.open(u)
+                        }
+                    }
+                    securityLedBadge(label: "XProtect", isActive: vm.xprotectEnabled, detail: vm.xprotectDetail) {
+                        vm.refreshSystemIndicators()
+                    }
                 }
-                .buttonStyle(SoftActionButtonStyle(
-                    tone: vm.activeCubeFace == .updates || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
-                    isNightMode: vm.isNightMode
-                ))
-                .help("Rotate to Xguard Updates & CVE Audit (⌘U)")
 
-                Button {
-                    vm.showCubeFace(.about, toggleIfSame: true)
-                } label: {
-                    Label("About", systemImage: "info.circle")
-                }
-                .buttonStyle(SoftActionButtonStyle(
-                    tone: vm.activeCubeFace == .about ? .lightBlue : .neutralGrey,
-                    isNightMode: vm.isNightMode
-                ))
-                .help("Rotate to About Xguard")
+                HStack(spacing: 8) {
+                    Toggle("Hidden Folders", isOn: Binding(
+                        get: { vm.showHiddenFinderFiles },
+                        set: { vm.setShowHiddenFinderFiles($0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12, weight: .semibold))
+                    .disabled(vm.isTogglingHiddenFiles)
+                    .help("Toggle Finder AppleShowAllFiles and restart Finder immediately (zero password prompts)")
 
-                Button {
-                    vm.toggleNightMode()
-                } label: {
-                    Label(vm.isNightMode ? "Day" : "Night", systemImage: vm.isNightMode ? "sun.max.fill" : "moon.fill")
-                }
-                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                .help(vm.isNightMode ? "Switch to Day Mode" : "Switch to Night Mode")
+                    Button {
+                        vm.showCubeFace(.snapshots, toggleIfSame: true)
+                    } label: {
+                        Label("APFS", systemImage: "internaldrive")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(
+                        tone: vm.activeCubeFace == .snapshots ? .lightBlue : .neutralGrey,
+                        isNightMode: vm.isNightMode
+                    ))
+                    .help("Rotate to APFS Local Snapshots & clean up space")
 
-                Button {
-                    if !vm.showLog { vm.loadScheduledLogIfNeeded() }
-                    vm.showLog.toggle()
-                } label: {
-                    Text(vm.showLog ? "Hide Log" : "Show Log")
-                }
-                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    Button {
+                        vm.showCubeFace(.updates, toggleIfSame: true)
+                    } label: {
+                        Label(vm.pendingReleaseVer != nil ? "Update!" : "Updates", systemImage: "shield.lefthalf.filled")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(
+                        tone: vm.activeCubeFace == .updates || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
+                        isNightMode: vm.isNightMode
+                    ))
+                    .help("Rotate to Xguard Updates & CVE Audit (⌘U)")
 
-                Button {
-                    vm.scanDependencies(forceRefresh: true)
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                .disabled(vm.isScanning || vm.isUpdating)
-                .help("Empty caches and re-scan /Applications & update feeds")
+                    Button {
+                        vm.showCubeFace(.about, toggleIfSame: true)
+                    } label: {
+                        Label("About", systemImage: "info.circle")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(
+                        tone: vm.activeCubeFace == .about ? .lightBlue : .neutralGrey,
+                        isNightMode: vm.isNightMode
+                    ))
+                    .help("Rotate to About Xguard")
 
-                Button {
-                    if vm.activeCubeFace != .main { vm.showCubeFace(.main) }
-                    vm.updateAll()
-                } label: {
-                    Label(vm.isUpdating ? "Updating..." : "Update All", systemImage: "arrow.down.circle.fill")
+                    Button {
+                        vm.toggleNightMode()
+                    } label: {
+                        Label(vm.isNightMode ? "Day" : "Night", systemImage: vm.isNightMode ? "sun.max.fill" : "moon.fill")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .help(vm.isNightMode ? "Switch to Day Mode" : "Switch to Night Mode")
+
+                    Button {
+                        if !vm.showLog { vm.loadScheduledLogIfNeeded() }
+                        vm.showLog.toggle()
+                    } label: {
+                        Text(vm.showLog ? "Hide Log" : "Show Log")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    Button {
+                        vm.scanDependencies(forceRefresh: true)
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isScanning || vm.isUpdating)
+                    .help("Empty caches and re-scan /Applications & update feeds")
+
+                    Button {
+                        if vm.activeCubeFace != .main { vm.showCubeFace(.main) }
+                        vm.updateAll()
+                    } label: {
+                        Label(vm.isUpdating ? "Updating..." : "Update All", systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                    .disabled(vm.isScanning || vm.isUpdating || !vm.items.contains(where: { vm.canAutoUpdate($0) }))
                 }
-                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-                .disabled(vm.isScanning || vm.isUpdating || !vm.items.contains(where: { vm.canAutoUpdate($0) }))
             }
-            .padding(14)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
             .background(headerBg)
 
             Rectangle()
@@ -3461,6 +4060,12 @@ struct DashboardView: View {
                             .frame(width: geo.size.width, height: geo.size.height)
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .main)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else if vm.activeCubeFace == .snapshots {
+                        snapshotsCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .snapshots)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else if vm.activeCubeFace == .updates {
                         updatesCubeFace
@@ -3497,9 +4102,10 @@ struct DashboardView: View {
         }
         .background(bodyBg)
         .preferredColorScheme(vm.isNightMode ? .dark : .light)
-        .frame(minWidth: 840, minHeight: 480)
+        .frame(minWidth: 880, minHeight: 520)
         .onAppear {
             vm.loadScheduledLogIfNeeded()
+            vm.refreshSystemIndicators()
             vm.startAutoScanWatchers()
             vm.scanDependencies(forceRefresh: true)
         }
@@ -3529,10 +4135,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
         setupStatusBar()
         vm.startAutoScanWatchers()
+        vm.refreshSystemIndicators()
+
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.vm.refreshSystemIndicators()
+        }
 
         let hosting = NSHostingView(rootView: DashboardView(vm: vm))
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 960, height: 580),
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 610),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -3577,12 +4192,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(NSMenuItem(title: "Quit Xguard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
-
-        let windowMenuItem = NSMenuItem()
-        mainMenu.addItem(windowMenuItem)
-        let windowMenu = NSMenu(title: "Window")
-        windowMenu.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
-        windowMenuItem.submenu = windowMenu
 
         NSApp.mainMenu = mainMenu
     }
