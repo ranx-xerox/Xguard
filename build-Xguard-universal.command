@@ -460,6 +460,19 @@ enum DepItemCompare {
     }
 }
 
+enum CubeFace: Int, Equatable {
+    case main = 0
+    case updates = 1
+    case about = 2
+}
+
+struct SelfUpdateAuditRow: Identifiable {
+    let id = UUID()
+    let label: String
+    let detail: String
+    let isWarning: Bool
+}
+
 final class UpdaterViewModel: ObservableObject {
     @Published var items: [DepItem] = []
     @Published var isScanning = false
@@ -470,6 +483,18 @@ final class UpdaterViewModel: ObservableObject {
     @Published var logOutput = ""
     @Published var showLog = false
     @Published var isNightMode: Bool = UserDefaults.standard.bool(forKey: "SequoiaGuardNightMode")
+    @Published var activeCubeFace: CubeFace = .main
+    @Published var cubeForward: Bool = true
+    @Published var isCheckingSelfUpdate: Bool = false
+    @Published var selfUpdateRows: [SelfUpdateAuditRow] = []
+    @Published var selfUpdateCheckedAt: String? = nil
+    @Published var selfSignedOk: Bool = true
+    @Published var pendingReleaseVer: String? = nil
+    @Published var pendingReleaseUrl: String? = nil
+    @Published var pendingReleaseIsPkg: Bool = false
+    @Published var pendingReleaseUseAuth: Bool = false
+    @Published var pendingReleasePage: String = ""
+    @Published var pendingNeedsToken: Bool = false
 
     private let includeHomebrew = false
     private let includeMas = true
@@ -556,6 +581,34 @@ final class UpdaterViewModel: ObservableObject {
         isNightMode.toggle()
         UserDefaults.standard.set(isNightMode, forKey: nightModeStorageKey)
         NSApp?.appearance = NSAppearance(named: isNightMode ? .darkAqua : .aqua)
+    }
+
+    func showCubeFace(_ target: CubeFace, toggleIfSame: Bool = false) {
+        let resolved: CubeFace = (toggleIfSame && activeCubeFace == target) ? .main : target
+        guard activeCubeFace != resolved else {
+            if resolved == .updates && selfUpdateRows.isEmpty && !isCheckingSelfUpdate {
+                checkSelfUpdatesAndSecurity()
+            }
+            return
+        }
+        let nextForward: Bool
+        if resolved == .main {
+            nextForward = false
+        } else if activeCubeFace == .main {
+            nextForward = true
+        } else {
+            nextForward = resolved.rawValue > activeCubeFace.rawValue
+        }
+        cubeForward = nextForward
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            withAnimation(.easeInOut(duration: 0.36)) {
+                self.activeCubeFace = resolved
+            }
+            if resolved == .updates && self.selfUpdateRows.isEmpty && !self.isCheckingSelfUpdate {
+                self.checkSelfUpdatesAndSecurity()
+            }
+        }
     }
 
     func loadScheduledLogIfNeeded() {
@@ -1727,8 +1780,17 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
+    func isVersionUnknown(_ raw: String) -> Bool {
+        DepItemCompare.isPlaceholder(raw)
+    }
+
+    func hasUnknownVersion(_ item: DepItem) -> Bool {
+        isVersionUnknown(item.installedVersion) || isVersionUnknown(item.latestVersion)
+    }
+
     func canAutoUpdate(_ item: DepItem) -> Bool {
-        if item.isPinned { return false }
+        if item.isPinned || item.brokenReason != nil { return false }
+        if hasUnknownVersion(item) { return false }
         let hasUpdater = item.downloadUrl != nil
             || item.manager == "Mac App Store"
             || item.manager == "Homebrew Formula"
@@ -1782,10 +1844,19 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
+    private struct StagedAppUpdate {
+        let item: DepItem
+        let tmpDir: String
+        let newAppPath: String
+        let targetAppPath: String
+    }
+
     func updateSingle(_ item: DepItem) {
         guard !isUpdating else { return }
         guard canAutoUpdate(item) else {
-            statusMessage = "No automated update package for \(item.name) — use Official Website or Open."
+            statusMessage = hasUnknownVersion(item)
+                ? "Cannot auto-update \(item.name): installed version is Unknown."
+                : "No automated update package for \(item.name) — use Official Website or Open."
             return
         }
 
@@ -1798,17 +1869,32 @@ final class UpdaterViewModel: ObservableObject {
             guard let self = self else { return }
 
             if let dl = item.downloadUrl, let targetPath = item.appPath {
-                let res = self.installSparkleUpdate(name: item.name, targetAppPath: targetPath, downloadUrl: dl, expectedSha256: item.expectedSha256)
+                let stagedRes = self.stageSparkleUpdate(item: item, downloadUrl: dl, targetAppPath: targetPath)
+                let finalRes: (ok: Bool, message: String)
+                if let staged = stagedRes.staged {
+                    defer { try? FileManager.default.removeItem(atPath: staged.tmpDir) }
+                    let direct = self.tryDirectUserReplace(newAppPath: staged.newAppPath, targetAppPath: staged.targetAppPath)
+                    if direct.ok {
+                        finalRes = (true, "Updated \(item.name) cleanly (0 prompts).")
+                    } else {
+                        let batchRes = self.replaceAppsBatchWithOsascript([staged])
+                        finalRes = batchRes.succeededIds.contains(item.id)
+                            ? (true, "Updated \(item.name) (ownership repaired for 0-prompt future updates).")
+                            : (false, batchRes.message)
+                    }
+                } else {
+                    finalRes = (false, stagedRes.error ?? "Failed preparing update for \(item.name).")
+                }
                 DispatchQueue.main.async {
-                    self.logOutput += "\n[\(item.manager)] \(item.name): \(res.message)\n"
-                    if res.ok {
+                    self.logOutput += "\n[\(item.manager)] \(item.name): \(finalRes.message)\n"
+                    if finalRes.ok {
                         self.refreshUpdatedItem(id: item.id, targetAppPath: targetPath)
                     } else {
                         self.failedIds.insert(item.id)
                     }
                     self.isUpdating = false
                     self.updatingId = nil
-                    self.statusMessage = res.message
+                    self.statusMessage = finalRes.message
                 }
                 return
             }
@@ -1842,13 +1928,47 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
-    private func replaceAppWithOsascript(name: String, newAppPath: String, targetAppPath: String) -> (ok: Bool, message: String) {
+    private func tryDirectUserReplace(newAppPath: String, targetAppPath: String) -> (ok: Bool, error: String?) {
         let fm = FileManager.default
+        let parentDir = URL(fileURLWithPath: targetAppPath).deletingLastPathComponent().path
+        guard fm.isWritableFile(atPath: targetAppPath) && fm.isWritableFile(atPath: parentDir) else {
+            return (false, "Requires admin permission")
+        }
         let bundleName = URL(fileURLWithPath: targetAppPath).lastPathComponent
         let backupDir = homePath(".config/sequoiaguard/backups")
         try? fm.createDirectory(atPath: backupDir, withIntermediateDirectories: true)
         let backupPath = backupDir + "/" + bundleName + "." + String(Int(Date().timeIntervalSince1970))
-        let shellCmd = "mv " + shellEscape(targetAppPath) + " " + shellEscape(backupPath) + " && ditto " + shellEscape(newAppPath) + " " + shellEscape(targetAppPath)
+        do {
+            try fm.moveItem(atPath: targetAppPath, toPath: backupPath)
+            let cpRes = runShell("ditto " + shellEscape(newAppPath) + " " + shellEscape(targetAppPath))
+            if cpRes.status == 0 {
+                refreshLaunchServicesAndTouch(targetAppPath)
+                return (true, nil)
+            }
+            try? fm.moveItem(atPath: backupPath, toPath: targetAppPath)
+            return (false, cpRes.stderr.isEmpty ? "ditto failed" : cpRes.stderr)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    private func replaceAppsBatchWithOsascript(_ batch: [StagedAppUpdate]) -> (succeededIds: Set<String>, message: String) {
+        guard !batch.isEmpty else { return ([], "No apps queued.") }
+        let fm = FileManager.default
+        let backupDir = homePath(".config/sequoiaguard/backups")
+        try? fm.createDirectory(atPath: backupDir, withIntermediateDirectories: true)
+        let uid = getuid()
+        let gid = getgid()
+        let ts = String(Int(Date().timeIntervalSince1970))
+
+        var commands: [String] = ["mkdir -p " + shellEscape(backupDir)]
+        for (idx, entry) in batch.enumerated() {
+            let bundleName = URL(fileURLWithPath: entry.targetAppPath).lastPathComponent
+            let backupPath = backupDir + "/" + bundleName + "." + ts + "." + String(idx)
+            let step = "if [ -e " + shellEscape(entry.targetAppPath) + " ]; then mv " + shellEscape(entry.targetAppPath) + " " + shellEscape(backupPath) + "; fi && ditto " + shellEscape(entry.newAppPath) + " " + shellEscape(entry.targetAppPath) + " && chown -Rh \(uid):\(gid) " + shellEscape(entry.targetAppPath) + " && if [ -e " + shellEscape(backupPath) + " ]; then chown -Rh \(uid):\(gid) " + shellEscape(backupPath) + "; fi"
+            commands.append(step)
+        }
+        let shellCmd = commands.joined(separator: " ; ")
         let escapedForAppleScript = shellCmd
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -1859,39 +1979,53 @@ final class UpdaterViewModel: ObservableObject {
         do {
             try osaProc.run()
             osaProc.waitUntilExit()
-            return osaProc.terminationStatus == 0
-                ? (true, "Updated \(name) with osascript admin permission (previous version backed up).")
-                : (false, "Admin authorization cancelled or failed for \(name).")
         } catch {
-            return (false, "Admin authorization failed for \(name): \(error.localizedDescription)")
+            return ([], "Admin authorization failed: \(error.localizedDescription)")
         }
+
+        guard osaProc.terminationStatus == 0 else {
+            return ([], "Admin authorization cancelled or failed.")
+        }
+        var succeeded: Set<String> = []
+        for entry in batch where fm.fileExists(atPath: entry.targetAppPath) {
+            refreshLaunchServicesAndTouch(entry.targetAppPath)
+            succeeded.insert(entry.item.id)
+        }
+        let names = batch.map { $0.item.name }.joined(separator: ", ")
+        return (succeeded, "Updated \(succeeded.count)/\(batch.count) protected app(s) with 1 admin prompt (\(names)).")
     }
 
-    private func installSparkleUpdate(name: String, targetAppPath: String, downloadUrl: String, expectedSha256: String? = nil) -> (ok: Bool, message: String) {
+    private func stageSparkleUpdate(item: DepItem, downloadUrl: String, targetAppPath: String) -> (staged: StagedAppUpdate?, error: String?) {
+        let name = item.name
         let oldTeam = teamIdentifier(at: targetAppPath)
         guard !oldTeam.isEmpty else {
-            return (false, "Skipped \(name): could not read Apple Team ID signature.")
+            return (nil, "Skipped \(name): could not read Apple Team ID signature.")
         }
         guard let url = URL(string: downloadUrl), url.scheme == "https" else {
-            return (false, "Invalid download URL for \(name).")
+            return (nil, "Invalid download URL for \(name).")
         }
 
-        let tmpDir = NSTemporaryDirectory() + "sg-upd-" + UUID().uuidString
+        let tmpDir = NSTemporaryDirectory() + "xg-upd-" + UUID().uuidString
         let fm = FileManager.default
         try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(atPath: tmpDir) }
+        var keepTmpDir = false
+        defer {
+            if !keepTmpDir {
+                try? fm.removeItem(atPath: tmpDir)
+            }
+        }
 
         let archivePath = tmpDir + "/update.bin"
         let dlRes = runShell("curl -fsSL -A 'Xguard/1.0' " + shellEscape(downloadUrl) + " -o " + shellEscape(archivePath))
         guard dlRes.status == 0 else {
-            return (false, "Download failed for \(name).")
+            return (nil, "Download failed for \(name).")
         }
 
-        if let expected = expectedSha256?.lowercased(), expected.count == 64 {
+        if let expected = item.expectedSha256?.lowercased(), expected.count == 64 {
             let shaRes = runShell("shasum -a 256 " + shellEscape(archivePath) + " | awk '{print $1}'")
             let actual = shaRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard actual == expected else {
-                return (false, "Rejected \(name): SHA-256 checksum mismatch.")
+                return (nil, "Rejected \(name): SHA-256 checksum mismatch.")
             }
         }
 
@@ -1907,7 +2041,7 @@ final class UpdaterViewModel: ObservableObject {
         let fileType = runShell("file -b " + shellEscape(archivePath)).stdout.lowercased()
         if fileType.contains("zip") || downloadUrl.lowercased().hasSuffix(".zip") {
             let unz = runShell("ditto -xk " + shellEscape(archivePath) + " " + shellEscape(extractDir))
-            guard unz.status == 0 else { return (false, "Failed extracting \(name) zip.") }
+            guard unz.status == 0 else { return (nil, "Failed extracting \(name) zip.") }
         } else {
             let dmgPath = tmpDir + "/update.dmg"
             try? fm.moveItem(atPath: archivePath, toPath: dmgPath)
@@ -1916,93 +2050,109 @@ final class UpdaterViewModel: ObservableObject {
                 mountedDmg = true
             } else {
                 let unz = runShell("ditto -xk " + shellEscape(dmgPath) + " " + shellEscape(extractDir))
-                guard unz.status == 0 else { return (false, "Failed opening \(name) installer archive.") }
+                guard unz.status == 0 else { return (nil, "Failed opening \(name) installer archive.") }
             }
         }
 
         let bundleName = URL(fileURLWithPath: targetAppPath).lastPathComponent
         let candidate = extractDir + "/" + bundleName
-        let newAppPath: String
+        let sourceAppPath: String
         if fm.fileExists(atPath: candidate) {
-            newAppPath = candidate
+            sourceAppPath = candidate
         } else if let firstApp = (try? fm.contentsOfDirectory(atPath: extractDir))?.first(where: { $0.hasSuffix(".app") }) {
-            newAppPath = extractDir + "/" + firstApp
+            sourceAppPath = extractDir + "/" + firstApp
         } else {
-            return (false, "No .app bundle found inside \(name) archive.")
+            return (nil, "No .app bundle found inside \(name) archive.")
         }
 
-        let newInfoPath = newAppPath + "/Contents/Info.plist"
+        let stagedDir = tmpDir + "/staged"
+        try? fm.createDirectory(atPath: stagedDir, withIntermediateDirectories: true)
+        let stagedAppPath = stagedDir + "/" + bundleName
+        let copyStaged = runShell("ditto " + shellEscape(sourceAppPath) + " " + shellEscape(stagedAppPath))
+        guard copyStaged.status == 0 else {
+            return (nil, "Failed staging \(name) update bundle.")
+        }
+
+        let newInfoPath = stagedAppPath + "/Contents/Info.plist"
         if let newPlistData = fm.contents(atPath: newInfoPath),
            let newInfo = try? PropertyListSerialization.propertyList(from: newPlistData, format: nil) as? [String: Any] {
             if let minSys = newInfo["LSMinimumSystemVersion"] as? String, !minSys.isEmpty,
                DepItemCompare.compare(currentOSVersion, minSys) < 0 {
-                return (false, "Skipped \(name): update requires macOS \(minSys) (you run \(currentOSVersion)).")
+                return (nil, "Skipped \(name): update requires macOS \(minSys) (you run \(currentOSVersion)).")
             }
             if let execName = newInfo["CFBundleExecutable"] as? String {
-                let execPath = newAppPath + "/Contents/MacOS/" + execName
+                let execPath = stagedAppPath + "/Contents/MacOS/" + execName
                 let newArchs = detectBinaryArchs(executablePath: execPath)
                 #if arch(x86_64)
                 if !newArchs.isEmpty && !newArchs.contains("x86_64") {
-                    return (false, "Skipped \(name): update is Apple Silicon (arm64) only and cannot run on Intel x86_64.")
+                    return (nil, "Skipped \(name): update is Apple Silicon (arm64) only and cannot run on Intel x86_64.")
                 }
                 #elseif arch(arm64)
                 let oldInfo = readRawPlistDict(atPath: targetAppPath + "/Contents/Info.plist")
                 let oldExecName = (oldInfo?["CFBundleExecutable"] as? String) ?? execName
                 let oldArchs = detectBinaryArchs(executablePath: targetAppPath + "/Contents/MacOS/" + oldExecName)
                 if !newArchs.isEmpty && oldArchs.contains("arm64") && !newArchs.contains("arm64") {
-                    return (false, "Skipped \(name): update lacks native Apple Silicon (arm64) support.")
+                    return (nil, "Skipped \(name): update lacks native Apple Silicon (arm64) support.")
                 }
                 #endif
             }
         }
 
-        let verifyRes = runShell("codesign --verify --deep --strict " + shellEscape(newAppPath))
+        let verifyRes = runShell("codesign --verify --deep --strict " + shellEscape(stagedAppPath))
         guard verifyRes.status == 0 else {
-            return (false, "Rejected \(name): code signature verification failed.")
+            return (nil, "Rejected \(name): code signature verification failed.")
         }
-        let newTeam = teamIdentifier(at: newAppPath)
+        let newTeam = teamIdentifier(at: stagedAppPath)
         guard newTeam == oldTeam else {
-            return (false, "Rejected \(name): Apple Team ID mismatch (\(newTeam) != \(oldTeam)).")
+            return (nil, "Rejected \(name): Apple Team ID mismatch (\(newTeam) != \(oldTeam)).")
         }
 
-        if fm.isWritableFile(atPath: targetAppPath) {
-            do {
-                try fm.trashItem(at: URL(fileURLWithPath: targetAppPath), resultingItemURL: nil)
-                let cpRes = runShell("ditto " + shellEscape(newAppPath) + " " + shellEscape(targetAppPath))
-                if cpRes.status == 0 {
-                    refreshLaunchServicesAndTouch(targetAppPath)
-                    return (true, "Updated \(name) cleanly (previous app saved in Trash).")
-                }
-            } catch {
-                // Fall back to osascript administrator privileges below
-            }
-        }
-        let adminRes = replaceAppWithOsascript(name: name, newAppPath: newAppPath, targetAppPath: targetAppPath)
-        if adminRes.ok {
-            refreshLaunchServicesAndTouch(targetAppPath)
-        }
-        return adminRes
+        keepTmpDir = true
+        return (StagedAppUpdate(item: item, tmpDir: tmpDir, newAppPath: stagedAppPath, targetAppPath: targetAppPath), nil)
     }
 
     func updateAll() {
         guard !isUpdating else { return }
-        isUpdating = true
-        statusMessage = "Updating all ready non-Apple apps..."
-
-        let targets = items.filter {
-            $0.isOutdated && !$0.isPinned && ($0.manager == "Sparkle Appcast" || $0.manager == "Vendor Website" || $0.manager == "Mac App Store")
+        let targets = items.filter { canAutoUpdate($0) }
+        guard !targets.isEmpty else {
+            statusMessage = "No eligible updates ready."
+            return
         }
+
+        isUpdating = true
+        statusMessage = "Staging \(targets.count) eligible app update(s)..."
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             var okCount = 0
+            var needsAdmin: [StagedAppUpdate] = []
+            defer {
+                for entry in needsAdmin {
+                    try? FileManager.default.removeItem(atPath: entry.tmpDir)
+                }
+            }
+
+            // 1. Download, verify, and apply any user-writable app updates with 0 prompts
             for item in targets {
                 if (item.manager == "Sparkle Appcast" || item.manager == "Vendor Website"),
                    let dl = item.downloadUrl, let path = item.appPath {
-                    let res = self.installSparkleUpdate(name: item.name, targetAppPath: path, downloadUrl: dl, expectedSha256: item.expectedSha256)
-                    if res.ok { okCount += 1 }
-                    DispatchQueue.main.async {
-                        self.logOutput += "\n[\(item.manager)] \(res.message)"
+                    let stagedRes = self.stageSparkleUpdate(item: item, downloadUrl: dl, targetAppPath: path)
+                    guard let staged = stagedRes.staged else {
+                        let errMsg = stagedRes.error ?? "Failed staging \(item.name)."
+                        DispatchQueue.main.async {
+                            self.logOutput += "\n[\(item.manager)] \(errMsg)"
+                        }
+                        continue
+                    }
+                    let direct = self.tryDirectUserReplace(newAppPath: staged.newAppPath, targetAppPath: staged.targetAppPath)
+                    if direct.ok {
+                        try? FileManager.default.removeItem(atPath: staged.tmpDir)
+                        okCount += 1
+                        DispatchQueue.main.async {
+                            self.logOutput += "\n[\(item.manager)] Updated \(item.name) cleanly (0 prompts)."
+                        }
+                    } else {
+                        needsAdmin.append(staged)
                     }
                 } else if item.manager == "Mac App Store", let masId = item.masId {
                     let res = self.runShell("mas upgrade \(masId)")
@@ -2010,12 +2160,10 @@ final class UpdaterViewModel: ObservableObject {
                     DispatchQueue.main.async {
                         self.logOutput += "\n[App Store] \(item.name): exit \(res.status)"
                     }
-                }
-            }
-
-            if self.includeHomebrew || self.includeMas {
-                for dep in self.items where (dep.manager == "Homebrew Formula" || dep.manager == "Homebrew Cask") && dep.isOutdated && !dep.isPinned {
-                    let cmd = dep.manager == "Homebrew Cask" ? "brew upgrade --cask '\(dep.name)'" : "brew upgrade '\(dep.name)'"
+                } else if item.manager == "Homebrew Formula" || item.manager == "Homebrew Cask" {
+                    let cmd = item.manager == "Homebrew Cask"
+                        ? "brew upgrade --cask " + self.shellEscape(item.name)
+                        : "brew upgrade " + self.shellEscape(item.name)
                     let res = self.runShell(cmd)
                     if res.status == 0 { okCount += 1 }
                     DispatchQueue.main.async {
@@ -2024,9 +2172,21 @@ final class UpdaterViewModel: ObservableObject {
                 }
             }
 
+            // 2. Apply all remaining protected apps in ONE single osascript prompt & repair ownership for 0-prompt future updates
+            if !needsAdmin.isEmpty {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Installing \(needsAdmin.count) protected app(s) with 1 admin prompt..."
+                }
+                let batchRes = self.replaceAppsBatchWithOsascript(needsAdmin)
+                okCount += batchRes.succeededIds.count
+                DispatchQueue.main.async {
+                    self.logOutput += "\n[Batch Install] \(batchRes.message)"
+                }
+            }
+
             DispatchQueue.main.async {
                 self.isUpdating = false
-                self.statusMessage = targets.isEmpty ? "No unpinned updates ready." : "Completed \(okCount)/\(targets.count) app updates."
+                self.statusMessage = "Completed \(okCount)/\(targets.count) app updates."
                 self.scanDependencies()
             }
         }
@@ -2334,28 +2494,39 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
+    func triggerPendingSelfUpdate() {
+        guard let ver = pendingReleaseVer, let dlUrl = pendingReleaseUrl else { return }
+        installSelfUpdate(downloadUrl: dlUrl, newVersion: ver, usePrivateAuth: pendingReleaseUseAuth, isPkg: pendingReleaseIsPkg)
+    }
+
     func checkSelfUpdatesAndSecurity() {
-        guard !isScanning && !isUpdating else { return }
-        isScanning = true
+        guard !isCheckingSelfUpdate else { return }
+        isCheckingSelfUpdate = true
         statusMessage = "Checking Xguard security, JSON sources & CVE feeds..."
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             var report: [String] = []
+            var rows: [SelfUpdateAuditRow] = []
             let currentAppVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
 
             // 1. Self bundle signature integrity
             let selfVerify = self.runShell("codesign --verify --deep --strict " + self.shellEscape(Bundle.main.bundlePath))
             let selfSignedOk = selfVerify.status == 0
-            report.append("• App Integrity (codesign): " + (selfSignedOk ? "Verified (native Swift Universal binary, no Node/Electron runtime)" : "WARNING — bundle signature check failed"))
+            let signMsg = selfSignedOk ? "Verified (native Swift Universal binary, no Node/Electron runtime)" : "WARNING — bundle signature check failed"
+            report.append("• App Integrity (codesign): " + signMsg)
+            rows.append(SelfUpdateAuditRow(label: "App Integrity (codesign)", detail: signMsg, isWarning: !selfSignedOk))
 
             // 2. Force-refresh JSON vendor catalog
             self.cachedVendorCatalogAt = nil
             let refreshed = self.fetchVendorCatalog()
-            report.append("• Vendor JSON Catalog: Refreshed (\(refreshed.stable.count) stable entries)")
+            let catalogMsg = "Refreshed (\(refreshed.stable.count) stable entries)"
+            report.append("• Vendor JSON Catalog: " + catalogMsg)
+            rows.append(SelfUpdateAuditRow(label: "Vendor JSON Catalog", detail: catalogMsg, isWarning: refreshed.stable.isEmpty))
 
             // 3. Check macOS Sequoia security baseline via Apple GDMF feed
             var sequoiaNote = "macOS \(self.currentOSVersion) (could not reach Apple PMV feed)"
+            var sequoiaWarn = false
             let gdmf = self.fetchJSONSync(urlString: "https://gdmf.apple.com/v2/pmv", timeout: 8)
             if let data = gdmf.data,
                let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -2368,12 +2539,14 @@ final class UpdaterViewModel: ObservableObject {
                 if let latestMacOS = matching.max(by: { DepItemCompare.compare($0, $1) < 0 }) {
                     if DepItemCompare.compare(latestMacOS, self.currentOSVersion) > 0 {
                         sequoiaNote = "macOS \(self.currentOSVersion) -> Apple security update \(latestMacOS) available in System Settings"
+                        sequoiaWarn = true
                     } else {
                         sequoiaNote = "macOS \(self.currentOSVersion) (matches latest Apple \(latestMacOS))"
                     }
                 }
             }
             report.append("• OS Security Baseline: " + sequoiaNote)
+            rows.append(SelfUpdateAuditRow(label: "OS Security Baseline", detail: sequoiaNote, isWarning: sequoiaWarn))
 
             // 4. Local Node.js & npm CVE audit via nodejs.org + OSV.dev
             let nodeRes = self.runShell("command -v node >/dev/null 2>&1 && node -v || true")
@@ -2383,6 +2556,7 @@ final class UpdaterViewModel: ObservableObject {
                 let majorPrefix = cleanNode.split(separator: ".").first.map { "v\($0)." } ?? ""
                 let nodeIdx = self.fetchJSONSync(urlString: "https://nodejs.org/dist/index.json", timeout: 8)
                 var nodeStatus = "Node.js \(nodeVerRaw) installed"
+                var nodeWarn = false
                 if let data = nodeIdx.data,
                    let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                     let branch = arr.filter { ($0["version"] as? String ?? "").hasPrefix(majorPrefix) }
@@ -2394,6 +2568,7 @@ final class UpdaterViewModel: ObservableObject {
                         }
                         if hasSecPatch {
                             nodeStatus = "Node.js \(nodeVerRaw) -> SECURITY CVE PATCH \(latestInBranch) available!"
+                            nodeWarn = true
                         } else if DepItemCompare.compare(cleanLat, cleanNode) > 0 {
                             nodeStatus = "Node.js \(nodeVerRaw) -> update \(latestInBranch) available"
                         } else {
@@ -2402,8 +2577,11 @@ final class UpdaterViewModel: ObservableObject {
                     }
                 }
                 report.append("• Runtime CVE Check: " + nodeStatus)
+                rows.append(SelfUpdateAuditRow(label: "Runtime CVE Check", detail: nodeStatus, isWarning: nodeWarn))
             } else {
-                report.append("• Runtime CVE Check: No local Node.js detected (Xguard is pure Swift)")
+                let noNode = "No local Node.js detected (Xguard is pure Swift)"
+                report.append("• Runtime CVE Check: " + noNode)
+                rows.append(SelfUpdateAuditRow(label: "Runtime CVE Check", detail: noNode, isWarning: false))
             }
 
             let npmRes = self.runShell("command -v npm >/dev/null 2>&1 && npm ls -g --json --depth=0 || true")
@@ -2431,9 +2609,13 @@ final class UpdaterViewModel: ObservableObject {
                             }
                         }
                         if vulnHits.isEmpty {
-                            report.append("• npm Global OSV CVE Scan: 0 CVEs across \(pkgNames.count) packages")
+                            let okMsg = "0 CVEs across \(pkgNames.count) packages"
+                            report.append("• npm Global OSV CVE Scan: " + okMsg)
+                            rows.append(SelfUpdateAuditRow(label: "npm Global OSV CVE Scan", detail: okMsg, isWarning: false))
                         } else {
-                            report.append("• npm Global OSV CVE Scan: \(vulnHits.count) AFFECTED — " + vulnHits.prefix(5).joined(separator: ", "))
+                            let warnMsg = "\(vulnHits.count) AFFECTED — " + vulnHits.prefix(5).joined(separator: ", ")
+                            report.append("• npm Global OSV CVE Scan: " + warnMsg)
+                            rows.append(SelfUpdateAuditRow(label: "npm Global OSV CVE Scan", detail: warnMsg, isWarning: true))
                         }
                     }
                 }
@@ -2482,69 +2664,47 @@ final class UpdaterViewModel: ObservableObject {
                 }
                 if DepItemCompare.compare(cleanTag, currentAppVer) > 0 {
                     foundReleaseVer = cleanTag
-                    ghStatusNote = "• Xguard Release (\(repo)): v\(cleanTag) ready for 1-click update (installed v\(currentAppVer))"
+                    ghStatusNote = "v\(cleanTag) ready for 1-click update (installed v\(currentAppVer))"
                 } else {
-                    ghStatusNote = "• Xguard Release (\(repo)): v\(currentAppVer) is up to date (latest v\(cleanTag))"
+                    ghStatusNote = "v\(currentAppVer) is up to date (latest v\(cleanTag))"
                 }
             } else if gh.status == 0 {
-                ghStatusNote = "• Xguard Release (\(repo)): Network check failed (\(gh.error ?? "no response"))"
+                ghStatusNote = "Network check failed (\(gh.error ?? "no response"))"
             } else if gh.status == 401 || gh.status == 403 {
                 needsTokenSetup = true
-                ghStatusNote = "• Xguard Release (\(repo)): Private GitHub token rejected or expired (HTTP \(gh.status))"
+                ghStatusNote = "Private GitHub token rejected or expired (HTTP \(gh.status))"
             } else if ghToken == nil {
                 needsTokenSetup = true
-                ghStatusNote = "• Xguard Release (\(repo)): Private repo — add a Read-only Keychain token to enable 1-click self-updates"
+                ghStatusNote = "Private repo — add a Read-only Keychain token to enable 1-click self-updates"
             } else {
                 needsTokenSetup = true
                 let apiMsg = (gh.data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["message"] as? String) ?? "Not Found"
-                ghStatusNote = "• Xguard Release (\(repo)): HTTP \(gh.status) (\(apiMsg)) — ensure token permissions are saved ('Update' clicked) with Contents: Read-only"
+                ghStatusNote = "HTTP \(gh.status) (\(apiMsg)) — ensure token has Contents: Read-only"
             }
-            report.append(ghStatusNote)
+            report.append("• Xguard Release (\(repo)): " + ghStatusNote)
+            rows.append(SelfUpdateAuditRow(label: "Xguard Release (\(repo))", detail: ghStatusNote, isWarning: needsTokenSetup || gh.status == 0))
 
             let fullReport = report.joined(separator: "\n")
+            let df = DateFormatter()
+            df.timeStyle = .short
+            let timeStr = df.string(from: Date())
+
             DispatchQueue.main.async {
-                self.isScanning = false
+                self.isCheckingSelfUpdate = false
+                self.selfUpdateRows = rows
+                self.selfUpdateCheckedAt = timeStr
+                self.selfSignedOk = selfSignedOk
+                self.pendingReleaseVer = foundReleaseVer
+                self.pendingReleaseUrl = foundReleaseDownloadUrl
+                self.pendingReleaseIsPkg = foundReleaseIsPkg
+                self.pendingReleaseUseAuth = usePrivateAssetAuth
+                self.pendingReleasePage = foundReleasePage
+                self.pendingNeedsToken = needsTokenSetup
                 self.logOutput += "\n[Xguard Self-Update & CVE Audit]\n" + fullReport + "\n"
-                self.showLog = true
                 self.statusMessage = foundReleaseVer != nil
                     ? "Xguard v\(foundReleaseVer!) update available!"
                     : "Xguard security & JSON/CVE feeds refreshed."
                 self.scanDependencies()
-
-                let alert = NSAlert()
-                alert.alertStyle = selfSignedOk ? .informational : .warning
-                alert.messageText = foundReleaseVer != nil
-                    ? "Xguard v\(foundReleaseVer!) Update Available"
-                    : "Xguard Security & Source Audit"
-                alert.informativeText = fullReport
-                if let newVer = foundReleaseVer, let dlUrl = foundReleaseDownloadUrl {
-                    alert.addButton(withTitle: "Update Xguard Now")
-                    alert.addButton(withTitle: "Open GitHub")
-                    alert.addButton(withTitle: "Close")
-                    let resp = alert.runModal()
-                    if resp == .alertFirstButtonReturn {
-                        self.installSelfUpdate(downloadUrl: dlUrl, newVersion: newVer, usePrivateAuth: usePrivateAssetAuth, isPkg: foundReleaseIsPkg)
-                    } else if resp == .alertSecondButtonReturn, let u = URL(string: foundReleasePage) {
-                        NSWorkspace.shared.open(u)
-                    }
-                } else if needsTokenSetup {
-                    alert.addButton(withTitle: "OK")
-                    alert.addButton(withTitle: "Configure Private Token…")
-                    alert.addButton(withTitle: "Open GitHub Actions")
-                    let resp = alert.runModal()
-                    if resp == .alertSecondButtonReturn {
-                        (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
-                    } else if resp == .alertThirdButtonReturn, let u = URL(string: foundReleasePage) {
-                        NSWorkspace.shared.open(u)
-                    }
-                } else {
-                    alert.addButton(withTitle: "OK")
-                    alert.addButton(withTitle: "Open GitHub Actions")
-                    let resp = alert.runModal()
-                    if resp == .alertSecondButtonReturn, let u = URL(string: foundReleasePage) {
-                        NSWorkspace.shared.open(u)
-                    }
-                }
             }
         }
     }
@@ -2647,6 +2807,54 @@ struct SoftActionButtonStyle: ButtonStyle {
     }
 }
 
+struct CubeFaceModifier: ViewModifier {
+    let angle: Double
+    let anchor: UnitPoint
+    let offsetX: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .compositingGroup()
+            .rotation3DEffect(
+                .degrees(angle),
+                axis: (x: 0, y: 1, z: 0),
+                anchor: anchor,
+                anchorZ: 0,
+                perspective: 0.42
+            )
+            .offset(x: offsetX)
+    }
+}
+
+extension AnyTransition {
+    static func cubeTurn(width: CGFloat, forward: Bool) -> AnyTransition {
+        let safeW = max(width, 320)
+        if forward {
+            return .asymmetric(
+                insertion: .modifier(
+                    active: CubeFaceModifier(angle: 88, anchor: .leading, offsetX: safeW),
+                    identity: CubeFaceModifier(angle: 0, anchor: .leading, offsetX: 0)
+                ),
+                removal: .modifier(
+                    active: CubeFaceModifier(angle: -88, anchor: .trailing, offsetX: -safeW),
+                    identity: CubeFaceModifier(angle: 0, anchor: .trailing, offsetX: 0)
+                )
+            )
+        } else {
+            return .asymmetric(
+                insertion: .modifier(
+                    active: CubeFaceModifier(angle: -88, anchor: .trailing, offsetX: -safeW),
+                    identity: CubeFaceModifier(angle: 0, anchor: .trailing, offsetX: 0)
+                ),
+                removal: .modifier(
+                    active: CubeFaceModifier(angle: 88, anchor: .leading, offsetX: safeW),
+                    identity: CubeFaceModifier(angle: 0, anchor: .leading, offsetX: 0)
+                )
+            )
+        }
+    }
+}
+
 struct DashboardView: View {
     @ObservedObject var vm: UpdaterViewModel
 
@@ -2668,6 +2876,12 @@ struct DashboardView: View {
             : Color(red: 0.97, green: 0.97, blue: 0.98)
     }
 
+    private var cardBg: Color {
+        vm.isNightMode
+            ? Color(red: 0.15, green: 0.16, blue: 0.19)
+            : Color.white
+    }
+
     private var dividerColor: Color {
         vm.isNightMode
             ? Color(white: 0.24)
@@ -2684,9 +2898,364 @@ struct DashboardView: View {
         return "\(item.manager)\(archPart)\(pathPart)"
     }
 
+    @ViewBuilder
+    private var mainAppsFace: some View {
+        if vm.isScanning && vm.items.isEmpty {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("Scanning non-Apple apps in /Applications & checking Sparkle feeds...")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if vm.items.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "app.badge.checkmark")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.secondary)
+                Text("No Non-Apple Applications Found")
+                    .font(.headline)
+                Text("Install third-party apps in /Applications or ~/Applications to manage them here.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(vm.items.enumerated()), id: \.element.id) { index, item in
+                        HStack(spacing: 10) {
+                            if let path = item.appPath {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                                    .resizable()
+                                    .frame(width: 28, height: 28)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name)
+                                    .font(.headline)
+                                Text(rowSubtitle(item))
+                                    .font(.caption)
+                                    .foregroundStyle(item.brokenReason != nil ? .red : .secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+
+                            Group {
+                                if item.brokenReason != nil {
+                                    Text("Ghost Leftover")
+                                        .foregroundStyle(.red)
+                                } else if item.isPinned {
+                                    Text("\(item.installedVersion) · Pinned")
+                                        .foregroundStyle(.orange)
+                                } else if item.isOutdated {
+                                    let sameCore = DepItemCompare.compare(item.installedVersion, item.latestVersion) == 0
+                                    let leftLabel = sameCore && item.installedBuild != nil ? "\(item.installedVersion) (\(item.installedBuild!))" : item.installedVersion
+                                    let rightLabel = sameCore && item.latestBuild != nil ? "\(item.latestVersion) (\(item.latestBuild!))" : item.latestVersion
+                                    Text("\(leftLabel) -> \(rightLabel)")
+                                        .foregroundStyle(vm.isNightMode ? Color(red: 0.52, green: 0.78, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78))
+                                } else if item.installedVersion == "Unknown" && item.latestVersion != "Unknown" {
+                                    Text("Unknown -> \(item.latestVersion)")
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text(item.manager == "Built-in / Vendor Updater" ? "\(item.installedVersion) · Built-in" : "\(item.installedVersion) · Current")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+
+                            if item.brokenReason != nil {
+                                Button("Clean Up") {
+                                    vm.trashApp(item)
+                                }
+                                .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                                .help("Delete leftover stub \(item.appPath ?? item.name) from hard drive")
+                            } else {
+                                Button(item.isPinned ? "Unpin" : "Skip") {
+                                    vm.togglePin(item)
+                                }
+                                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                            }
+
+                            if item.brokenReason == nil && !vm.hasUnknownVersion(item) {
+                                Button(vm.updatingId == item.id ? "Updating..." : "Update") {
+                                    vm.updateSingle(item)
+                                }
+                                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                                .disabled(vm.isUpdating || !vm.canAutoUpdate(item))
+                                .help(vm.canAutoUpdate(item)
+                                    ? "Update \(item.name) directly (0 prompts if writable, or batched admin prompt)"
+                                    : (item.isPinned ? "Pinned — click Unpin to enable updates" : "No automated update package ready — use Official Website or Open"))
+                            }
+
+                            Button("Official Website") {
+                                vm.openWebsite(item)
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+                            .disabled(item.homepageUrl == nil && item.downloadUrl == nil)
+                            .help(item.homepageUrl ?? "Open official website")
+
+                            Button("Open") {
+                                vm.openApp(item)
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                            .disabled(item.appPath == nil || item.brokenReason != nil)
+                            .help(item.appPath != nil ? "Open \(item.name) directly" : "CLI package without a .app bundle")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(index % 2 == 0 ? bodyBg : rowEvenBg)
+                        .contextMenu {
+                            if item.appPath != nil {
+                                Button("Reveal in Finder") {
+                                    vm.revealInFinder(item)
+                                }
+                            }
+                            if item.appPath != nil || item.manager == "Homebrew Cask" {
+                                Button("Move \(item.name) to Trash") {
+                                    let confirm = NSAlert()
+                                    confirm.alertStyle = .warning
+                                    confirm.messageText = "Move \(item.name) to Trash?"
+                                    confirm.informativeText = item.appPath != nil
+                                        ? "This deletes \(item.appPath!) to Trash (using admin permission if protected) and removes it from Xguard."
+                                        : "This removes orphaned Homebrew Cask '\(item.name)' from your hard drive."
+                                    confirm.addButton(withTitle: "Move to Trash")
+                                    confirm.addButton(withTitle: "Cancel")
+                                    if confirm.runModal() == .alertFirstButtonReturn {
+                                        vm.trashApp(item)
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle()
+                            .fill(dividerColor.opacity(0.65))
+                            .frame(height: 1)
+                    }
+                }
+            }
+        }
+    }
+
+    private var updatesCubeFace: some View {
+        let readyApps = vm.items.filter { vm.canAutoUpdate($0) }
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let fallbackActionsUrl = "https://github.com/\(vm.currentSelfUpdateRepo())/actions"
+        let ghPage = vm.pendingReleasePage.isEmpty ? fallbackActionsUrl : vm.pendingReleasePage
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Button {
+                        vm.showCubeFace(.main)
+                    } label: {
+                        Label("Apps", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Xguard Updates & Security Audit")
+                            .font(.headline)
+                        Text(vm.selfUpdateCheckedAt.map { "Installed v\(appVer) · Last checked \($0)" } ?? "Installed v\(appVer)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+
+                    if let newVer = vm.pendingReleaseVer, vm.pendingReleaseUrl != nil {
+                        Button {
+                            vm.triggerPendingSelfUpdate()
+                        } label: {
+                            Label("Update Xguard to v\(newVer)", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                    }
+
+                    Button {
+                        vm.checkSelfUpdatesAndSecurity()
+                    } label: {
+                        Label(vm.isCheckingSelfUpdate ? "Checking..." : "Check Again", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isCheckingSelfUpdate)
+
+                    Button("GitHub & Token…") {
+                        (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    Button("Open GitHub") {
+                        if let u = URL(string: ghPage) { NSWorkspace.shared.open(u) }
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+                }
+
+                if vm.isCheckingSelfUpdate && vm.selfUpdateRows.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Verifying code signature, vendor catalogs, Apple PMV, OSV CVEs & GitHub Releases...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 36)
+                } else {
+                    if let newVer = vm.pendingReleaseVer {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.down.app.fill")
+                                .font(.title3)
+                                .foregroundStyle(.blue)
+                            Text("Xguard v\(newVer) is ready to install from \(vm.currentSelfUpdateRepo()).")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if vm.pendingReleaseUrl != nil {
+                                Button("Install Update") {
+                                    vm.triggerPendingSelfUpdate()
+                                }
+                                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                            }
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                    }
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(vm.selfUpdateRows.enumerated()), id: \.element.id) { idx, row in
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(row.isWarning ? Color.orange : Color.green)
+                                    .frame(width: 8, height: 8)
+                                Text(row.label)
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 190, alignment: .leading)
+                                Text(row.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            if idx < vm.selfUpdateRows.count - 1 {
+                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+                            }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                    HStack(spacing: 10) {
+                        Image(systemName: readyApps.isEmpty ? "checkmark.circle.fill" : "square.stack.3d.up.fill")
+                            .foregroundStyle(readyApps.isEmpty ? .green : .blue)
+                        Text(readyApps.isEmpty
+                            ? "All managed third-party applications are up to date."
+                            : "\(readyApps.count) Mac app update(s) ready in Dependencies.")
+                            .font(.subheadline)
+                        Spacer()
+                        if !readyApps.isEmpty {
+                            Button("Update All (\(readyApps.count))") {
+                                vm.showCubeFace(.main)
+                                vm.updateAll()
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                            .disabled(vm.isUpdating)
+                        }
+                        Button("Return to Apps") {
+                            vm.showCubeFace(.main)
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private var aboutCubeFace: some View {
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let buildNum = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+        #if arch(arm64)
+        let hostArch = "Apple Silicon (arm64)"
+        #else
+        let hostArch = "Intel (x86_64)"
+        #endif
+        let repoUrl = "https://github.com/\(vm.currentSelfUpdateRepo())"
+
+        return ScrollView {
+            VStack(spacing: 16) {
+                HStack {
+                    Button {
+                        vm.showCubeFace(.main)
+                    } label: {
+                        Label("Apps", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    Spacer()
+                    Button {
+                        vm.showCubeFace(.updates)
+                    } label: {
+                        Label("Updates & CVEs", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                }
+
+                VStack(spacing: 12) {
+                    if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
+                       let previewImg = NSImage(contentsOfFile: iconPath) {
+                        Image(nsImage: previewImg)
+                            .resizable()
+                            .frame(width: 88, height: 88)
+                            .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                    }
+
+                    Text("Xguard")
+                        .font(.system(size: 24, weight: .bold))
+
+                    Text("Version \(appVer) (Build \(buildNum)) · \(hostArch) · Universal arm64 + x86_64")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+
+                    Text("Native SwiftUI macOS updater & security guard. Inspects non-Apple apps, filters arm64/x86_64 packages accurately, verifies Apple Team ID & SHA-256 digests, and batches admin updates to minimize prompts.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 540)
+
+                    HStack(spacing: 10) {
+                        Button("Repository: \(vm.currentSelfUpdateRepo())") {
+                            if let u = URL(string: repoUrl) { NSWorkspace.shared.open(u) }
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+
+                        Button("Configure GitHub & Token…") {
+                            (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    }
+                    .padding(.top, 4)
+
+                    Text("Pure native SwiftUI & Core Animation — zero background Electron/Node overhead.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 6)
+                }
+                .padding(24)
+                .frame(maxWidth: 640)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(dividerColor, lineWidth: 1))
+            }
+            .padding(20)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
                    let headerIcon = NSImage(contentsOfFile: iconPath) {
                     Image(nsImage: headerIcon)
@@ -2699,8 +3268,33 @@ struct DashboardView: View {
                     Text(vm.statusMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-                Spacer()
+                Spacer(minLength: 8)
+
+                Button {
+                    vm.showCubeFace(.updates, toggleIfSame: true)
+                } label: {
+                    Label(vm.pendingReleaseVer != nil ? "Update!" : "Updates", systemImage: "shield.lefthalf.filled")
+                }
+                .buttonStyle(SoftActionButtonStyle(
+                    tone: vm.activeCubeFace == .updates || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
+                    isNightMode: vm.isNightMode
+                ))
+                .help("Rotate to Xguard Updates & CVE Audit (⌘U)")
+
+                Button {
+                    vm.showCubeFace(.about, toggleIfSame: true)
+                } label: {
+                    Label("About", systemImage: "info.circle")
+                }
+                .buttonStyle(SoftActionButtonStyle(
+                    tone: vm.activeCubeFace == .about ? .lightBlue : .neutralGrey,
+                    isNightMode: vm.isNightMode
+                ))
+                .help("Rotate to About Xguard")
+
                 Button {
                     vm.toggleNightMode()
                 } label: {
@@ -2727,155 +3321,45 @@ struct DashboardView: View {
                 .help("Empty caches and re-scan /Applications & update feeds")
 
                 Button {
+                    if vm.activeCubeFace != .main { vm.showCubeFace(.main) }
                     vm.updateAll()
                 } label: {
                     Label(vm.isUpdating ? "Updating..." : "Update All", systemImage: "arrow.down.circle.fill")
                 }
                 .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-                .disabled(vm.isScanning || vm.isUpdating)
+                .disabled(vm.isScanning || vm.isUpdating || !vm.items.contains(where: { vm.canAutoUpdate($0) }))
             }
-            .padding(16)
+            .padding(14)
             .background(headerBg)
 
             Rectangle()
                 .fill(dividerColor)
                 .frame(height: 1)
 
-            if vm.isScanning && vm.items.isEmpty {
-                VStack(spacing: 10) {
-                    ProgressView()
-                    Text("Scanning non-Apple apps in /Applications & checking Sparkle feeds...")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if vm.items.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "app.badge.checkmark")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.secondary)
-                    Text("No Non-Apple Applications Found")
-                        .font(.headline)
-                    Text("Install third-party apps in /Applications or ~/Applications to manage them here.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(vm.items.enumerated()), id: \.element.id) { index, item in
-                            HStack(spacing: 10) {
-                                if let path = item.appPath {
-                                    Image(nsImage: NSWorkspace.shared.icon(forFile: path))
-                                        .resizable()
-                                        .frame(width: 28, height: 28)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name)
-                                        .font(.headline)
-                                    Text(rowSubtitle(item))
-                                        .font(.caption)
-                                        .foregroundStyle(item.brokenReason != nil ? .red : .secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                                Spacer()
-
-                                Group {
-                                    if item.brokenReason != nil {
-                                        Text("Ghost Leftover")
-                                            .foregroundStyle(.red)
-                                    } else if item.isPinned {
-                                        Text("\(item.installedVersion) · Pinned")
-                                            .foregroundStyle(.orange)
-                                    } else if item.isOutdated {
-                                        let sameCore = DepItemCompare.compare(item.installedVersion, item.latestVersion) == 0
-                                        let leftLabel = sameCore && item.installedBuild != nil ? "\(item.installedVersion) (\(item.installedBuild!))" : item.installedVersion
-                                        let rightLabel = sameCore && item.latestBuild != nil ? "\(item.latestVersion) (\(item.latestBuild!))" : item.latestVersion
-                                        Text("\(leftLabel) -> \(rightLabel)")
-                                            .foregroundStyle(vm.isNightMode ? Color(red: 0.52, green: 0.78, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78))
-                                    } else if item.installedVersion == "Unknown" && item.latestVersion != "Unknown" {
-                                        Text("Unknown -> \(item.latestVersion)")
-                                            .foregroundStyle(.secondary)
-                                    } else {
-                                        Text(item.manager == "Built-in / Vendor Updater" ? "\(item.installedVersion) · Built-in" : "\(item.installedVersion) · Current")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .font(.system(.caption, design: .monospaced))
-                                .lineLimit(1)
-
-                                if item.brokenReason != nil {
-                                    Button("Clean Up") {
-                                        vm.trashApp(item)
-                                    }
-                                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-                                    .help("Delete leftover stub \(item.appPath ?? item.name) from hard drive")
-                                } else {
-                                    Button(item.isPinned ? "Unpin" : "Skip") {
-                                        vm.togglePin(item)
-                                    }
-                                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                                }
-
-                                Button(vm.updatingId == item.id ? "Updating..." : "Update") {
-                                    vm.updateSingle(item)
-                                }
-                                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-                                .disabled(vm.isUpdating || item.brokenReason != nil || !vm.canAutoUpdate(item))
-                                .help(item.brokenReason != nil
-                                    ? "Ghost leftover — click Clean Up to remove"
-                                    : (vm.canAutoUpdate(item)
-                                        ? "Update \(item.name) directly via osascript / automated installer"
-                                        : (item.isPinned ? "Pinned — click Unpin to enable updates" : "No automated update package ready — use Official Website or Open")))
-
-                                Button("Official Website") {
-                                    vm.openWebsite(item)
-                                }
-                                .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
-                                .disabled(item.homepageUrl == nil && item.downloadUrl == nil)
-                                .help(item.homepageUrl ?? "Open official website")
-
-                                Button("Open") {
-                                    vm.openApp(item)
-                                }
-                                .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-                                .disabled(item.appPath == nil || item.brokenReason != nil)
-                                .help(item.appPath != nil ? "Open \(item.name) directly" : "CLI package without a .app bundle")
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(index % 2 == 0 ? bodyBg : rowEvenBg)
-                            .contextMenu {
-                                if item.appPath != nil {
-                                    Button("Reveal in Finder") {
-                                        vm.revealInFinder(item)
-                                    }
-                                }
-                                if item.appPath != nil || item.manager == "Homebrew Cask" {
-                                    Button("Move \(item.name) to Trash") {
-                                        let confirm = NSAlert()
-                                        confirm.alertStyle = .warning
-                                        confirm.messageText = "Move \(item.name) to Trash?"
-                                        confirm.informativeText = item.appPath != nil
-                                            ? "This deletes \(item.appPath!) to Trash (using admin permission if protected) and removes it from Xguard."
-                                            : "This removes orphaned Homebrew Cask '\(item.name)' from your hard drive."
-                                        confirm.addButton(withTitle: "Move to Trash")
-                                        confirm.addButton(withTitle: "Cancel")
-                                        if confirm.runModal() == .alertFirstButtonReturn {
-                                            vm.trashApp(item)
-                                        }
-                                    }
-                                }
-                            }
-
-                            Rectangle()
-                                .fill(dividerColor.opacity(0.65))
-                                .frame(height: 1)
-                        }
+            GeometryReader { geo in
+                ZStack {
+                    if vm.activeCubeFace == .main {
+                        mainAppsFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .main)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else if vm.activeCubeFace == .updates {
+                        updatesCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .updates)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else {
+                        aboutCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .about)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     }
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
             }
 
             if vm.showLog {
@@ -2988,7 +3472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildStatusMenu() {
         guard let item = statusItem else { return }
         let outdated = vm.items.filter { $0.isOutdated && !$0.isPinned }
-        let actionable = outdated.filter { $0.manager == "Sparkle Appcast" || $0.manager == "Vendor Website" || $0.manager == "Mac App Store" }
+        let actionable = vm.items.filter { vm.canAutoUpdate($0) }
 
         if let button = item.button {
             if let trayPath = Bundle.main.path(forResource: "TrayIcon", ofType: "png"),
@@ -3066,12 +3550,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showAbout() {
-        NSApp.orderFrontStandardAboutPanel(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        openDashboard()
+        vm.showCubeFace(.about)
     }
 
     @objc private func checkSelfUpdates() {
         openDashboard()
+        vm.showCubeFace(.updates)
         vm.checkSelfUpdatesAndSecurity()
     }
 
@@ -3193,457 +3678,485 @@ echo "Universal architectures verified: $(lipo -archs "$APP_DIR/Contents/MacOS/$
 
 # 2. Bundle AppIcon.icns, AppPreviewIcon.png, and TrayIcon.png (cat-eye icon in Dock, Applications, Header & Tray)
 cat <<'EOF_EYE_B64' > "$WORK_DIR/cat_eye.b64"
-
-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
-2Qbs/9k=
-
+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
 EOF_EYE_B64
 (base64 -D -i "$WORK_DIR/cat_eye.b64" -o "$WORK_DIR/cat_eye_source.jpg" 2>/dev/null || base64 -d "$WORK_DIR/cat_eye.b64" > "$WORK_DIR/cat_eye_source.jpg")
 
@@ -3685,7 +4198,7 @@ func renderSquircleIcon(px: Int, padRatio: CGFloat, rimWidthRatio: CGFloat) -> D
     NSGraphicsContext.current?.saveGraphicsState()
     cardPath.addClip()
     if let img = srcImage {
-        let zoom = cardRect.insetBy(dx: -cardRect.width * 0.055, dy: -cardRect.height * 0.055)
+        let zoom = cardRect.insetBy(dx: -cardRect.width * 0.015, dy: -cardRect.height * 0.015)
         img.draw(in: zoom, from: .zero, operation: .sourceOver, fraction: 1.0)
     } else {
         NSColor(calibratedRed: 0.14, green: 0.22, blue: 0.34, alpha: 1.0).setFill()
