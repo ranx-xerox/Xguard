@@ -73,7 +73,7 @@ jobs:
       - name: Upload Xguard-Universal.pkg Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Xguard-Universal-macOS-Sequoia
+          name: Xguard-Universal-macOS
           path: dist-artifacts/Xguard-Universal.pkg
           retention-days: 30
 
@@ -85,5 +85,5 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg --clobber
           else
-            gh release create "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg --target "$TARGET_SHA" --title "Xguard $RELEASE_TAG" --notes "Universal (arm64 + x86_64) macOS Sequoia build #${{ github.run_number }}."
+            gh release create "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg --target "$TARGET_SHA" --title "Xguard $RELEASE_TAG" --notes "Universal (arm64 + x86_64) macOS build #${{ github.run_number }}."
           fi
