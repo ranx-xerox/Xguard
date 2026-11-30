@@ -2436,6 +2436,16 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
+    private func relaunchAppCleanly(at targetPath: String) {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let cmd = "while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done; /usr/bin/open " + shellEscape(targetPath)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", cmd]
+        try? proc.run()
+        NSApp.terminate(nil)
+    }
+
     private func installSelfUpdate(downloadUrl: String, newVersion: String, usePrivateAuth: Bool, isPkg: Bool) {
         let currentAppPath = Bundle.main.bundlePath
         let expectedBundleId = Bundle.main.bundleIdentifier ?? "com.sequoia.depguard"
@@ -2519,11 +2529,7 @@ final class UpdaterViewModel: ObservableObject {
                     DispatchQueue.main.async {
                         self.statusMessage = "Updated Xguard to v\(newVersion) (0 prompts)."
                         self.logOutput += "\n[Self-Update] Replaced Xguard.app v\(newVersion) directly (0 prompts).\n"
-                        let relaunch = Process()
-                        relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                        relaunch.arguments = ["-n", targetInstallPath]
-                        try? relaunch.run()
-                        NSApp.terminate(nil)
+                        self.relaunchAppCleanly(at: targetInstallPath)
                     }
                     return
                 }
@@ -2536,11 +2542,7 @@ final class UpdaterViewModel: ObservableObject {
                         self.statusMessage = "Updated Xguard to v\(newVersion)."
                         self.logOutput += "\n[Self-Update] Installed Xguard-Universal.pkg v\(newVersion).\n"
                         let targetLaunch = fm.fileExists(atPath: "/Applications/Xguard.app") ? "/Applications/Xguard.app" : currentAppPath
-                        let relaunch = Process()
-                        relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                        relaunch.arguments = ["-n", targetLaunch]
-                        try? relaunch.run()
-                        NSApp.terminate(nil)
+                        self.relaunchAppCleanly(at: targetLaunch)
                     } else {
                         self.statusMessage = "Installer cancelled or failed."
                         self.logOutput += "\n[Self-Update] Installer exited with status \(osa.status): \(osa.stderr)\n"
@@ -2596,11 +2598,7 @@ final class UpdaterViewModel: ObservableObject {
                 self.statusMessage = replaceResult.message
                 self.logOutput += "\n[Self-Update] \(replaceResult.message)\n"
                 if replaceResult.ok {
-                    let relaunch = Process()
-                    relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                    relaunch.arguments = ["-n", targetInstallPath]
-                    try? relaunch.run()
-                    NSApp.terminate(nil)
+                    self.relaunchAppCleanly(at: targetInstallPath)
                 }
             }
         }
@@ -3515,6 +3513,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.sequoia.depguard"
+        for other in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) where other.processIdentifier != myPid {
+            other.terminate()
+        }
         NSApp.appearance = NSAppearance(named: vm.isNightMode ? .darkAqua : .aqua)
         if let previewPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
            let dockIcon = NSImage(contentsOfFile: previewPath) {
@@ -4401,6 +4404,8 @@ cat <<EOF_INFO > "$APP_DIR/Contents/Info.plist"
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>LSMultipleInstancesProhibited</key>
+  <true/>
   <key>LSArchitecturePriority</key>
   <array>
     <string>arm64</string>
@@ -4737,6 +4742,7 @@ chmod +x "$USER_HOME/.local/bin/sequoia-autoupdate.sh"
 sed "s|/Users/YOUR_USERNAME|$USER_HOME|g" "/Applications/Xguard.app/Contents/Resources/com.sequoia.depguard.plist" > "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
 chown -Rh "$CONSOLE_USER":staff "/Applications/Xguard.app" 2>/dev/null || true
 chown -R "$CONSOLE_USER":staff "$USER_HOME/.local/bin/sequoia-autoupdate.sh" "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Xguard.app" >/dev/null 2>&1 || true
 
 launchctl bootout "gui/$USER_UID/com.sequoia.depguard" 2>/dev/null || true
 launchctl bootstrap "gui/$USER_UID" "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
