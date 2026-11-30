@@ -517,6 +517,8 @@ final class UpdaterViewModel: ObservableObject {
     @Published var xprotectDetail: String = "Checking XProtect..."
     @Published var showHiddenFinderFiles: Bool = false
     @Published var isTogglingHiddenFiles: Bool = false
+    @Published var edgeSnapEnabled: Bool = false
+    @Published var isTogglingEdgeSnap: Bool = false
     @Published var apfsSnapshots: [ApfsSnapshotItem] = []
     @Published var isLoadingSnapshots: Bool = false
     @Published var isDeletingSnapshot: Bool = false
@@ -2702,6 +2704,19 @@ final class UpdaterViewModel: ObservableObject {
             let hiddenVal = hiddenRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let hiddenOn = (hiddenVal == "1" || hiddenVal == "yes" || hiddenVal == "true")
 
+            // 5. macOS Window Edge Tiling (Half-screen drag snap on macOS 15+)
+            let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+            let snapRes = self.runShell("/usr/bin/defaults read com.apple.WindowManager EnableTilingByEdgeDrag 2>/dev/null || true")
+            let snapVal = snapRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let snapOn: Bool
+            if snapVal == "0" || snapVal == "no" || snapVal == "false" {
+                snapOn = false
+            } else if snapVal == "1" || snapVal == "yes" || snapVal == "true" {
+                snapOn = true
+            } else {
+                snapOn = (osMajor >= 15)
+            }
+
             DispatchQueue.main.async {
                 self.firewallEnabled = fwOn
                 self.firewallDetail = fwDetail
@@ -2711,6 +2726,9 @@ final class UpdaterViewModel: ObservableObject {
                 self.xprotectDetail = xpDetail
                 if !self.isTogglingHiddenFiles {
                     self.showHiddenFinderFiles = hiddenOn
+                }
+                if !self.isTogglingEdgeSnap {
+                    self.edgeSnapEnabled = snapOn
                 }
             }
         }
@@ -2735,6 +2753,37 @@ final class UpdaterViewModel: ObservableObject {
                 } else {
                     self.refreshSystemIndicators()
                     self.statusMessage = "Failed to toggle Finder hidden folders: \(res.stderr)"
+                }
+            }
+        }
+    }
+
+    func setEdgeSnapEnabled(_ enabled: Bool) {
+        guard !isTogglingEdgeSnap else { return }
+        let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        guard osMajor >= 15 else {
+            edgeSnapEnabled = false
+            statusMessage = "Native half-screen edge snap requires macOS 15+ (Sequoia or newer)."
+            return
+        }
+        isTogglingEdgeSnap = true
+        edgeSnapEnabled = enabled
+        let boolStr = enabled ? "true" : "false"
+        statusMessage = (enabled ? "Enabling" : "Disabling") + " left/right half-screen edge snap..."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let res = self.runShell("/usr/bin/defaults write com.apple.WindowManager EnableTilingByEdgeDrag -bool \(boolStr) && (/usr/bin/killall WindowManager 2>/dev/null || true)")
+            CFPreferencesAppSynchronize("com.apple.WindowManager" as CFString)
+            DispatchQueue.main.async {
+                self.isTogglingEdgeSnap = false
+                if res.status == 0 {
+                    self.statusMessage = enabled
+                        ? "Half-screen drag snap enabled (drag any window to left/right edge)."
+                        : "Half-screen drag snap disabled."
+                    self.logOutput += "\n[WindowManager] EnableTilingByEdgeDrag=\(boolStr)\n"
+                } else {
+                    self.refreshSystemIndicators()
+                    self.statusMessage = "Failed to update WindowManager edge snap."
                 }
             }
         }
@@ -3758,31 +3807,53 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
-    private func securityLedBadge(label: String, isActive: Bool?, detail: String, action: @escaping () -> Void) -> some View {
-        let dotColor: Color = isActive == true ? .green : (isActive == false ? .red : .gray)
-        Button(action: action) {
-            HStack(spacing: 5) {
+    private func dualLedPill(label: String, isActive: Bool?) -> some View {
+        let greenOn = (isActive == true)
+        let redOn = (isActive == false)
+        HStack(spacing: 6) {
+            HStack(spacing: 3) {
                 Circle()
-                    .fill(dotColor)
+                    .fill(greenOn ? Color.green : Color.green.opacity(0.18))
                     .frame(width: 8, height: 8)
-                    .shadow(color: dotColor.opacity(isActive == nil ? 0 : 0.65), radius: 3)
-                Text(label)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(vm.isNightMode ? Color.white.opacity(0.86) : Color.primary.opacity(0.78))
+                    .shadow(color: greenOn ? Color.green.opacity(0.75) : Color.clear, radius: 3)
+                Circle()
+                    .fill(redOn ? Color.red : Color.red.opacity(0.18))
+                    .frame(width: 8, height: 8)
+                    .shadow(color: redOn ? Color.red.opacity(0.75) : Color.clear, radius: 3)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3.5)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(vm.isNightMode ? Color.white.opacity(0.07) : Color.black.opacity(0.055))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(dividerColor.opacity(0.6), lineWidth: 1)
-            )
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(vm.isNightMode ? Color.white.opacity(0.86) : Color.primary.opacity(0.78))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(vm.isNightMode ? Color.white.opacity(0.07) : Color.black.opacity(0.055))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(dividerColor.opacity(0.6), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func securityLedDisplay(label: String, isActive: Bool?, detail: String) -> some View {
+        dualLedPill(label: label, isActive: isActive)
+            .help(detail)
+    }
+
+    @ViewBuilder
+    private func firewallLedButton(isActive: Bool?, detail: String) -> some View {
+        Button {
+            if let u = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall") {
+                NSWorkspace.shared.open(u)
+            }
+        } label: {
+            dualLedPill(label: "Firewall", isActive: isActive)
         }
         .buttonStyle(.plain)
-        .help(detail)
+        .help(detail + " — Click to open Firewall settings")
     }
 
     private func snapshotMetaLine(_ snap: ApfsSnapshotItem) -> String {
@@ -3973,33 +4044,38 @@ struct DashboardView: View {
     @ViewBuilder
     private var dashboardLedStrip: some View {
         HStack(spacing: 10) {
-            securityLedBadge(label: "Firewall", isActive: vm.firewallEnabled, detail: vm.firewallDetail) {
-                if let u = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall") {
-                    NSWorkspace.shared.open(u)
-                }
-            }
-            securityLedBadge(label: "Gatekeeper", isActive: vm.gatekeeperEnabled, detail: vm.gatekeeperDetail) {
-                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
-                    NSWorkspace.shared.open(u)
-                }
-            }
-            securityLedBadge(label: "XProtect", isActive: vm.xprotectEnabled, detail: vm.xprotectDetail) {
-                vm.refreshSystemIndicators()
-            }
+            firewallLedButton(isActive: vm.firewallEnabled, detail: vm.firewallDetail)
+            securityLedDisplay(label: "Gatekeeper", isActive: vm.gatekeeperEnabled, detail: vm.gatekeeperDetail)
+            securityLedDisplay(label: "XProtect", isActive: vm.xprotectEnabled, detail: vm.xprotectDetail)
         }
     }
 
     @ViewBuilder
     private var dashboardToolbarRow: some View {
-        HStack(spacing: 8) {
-            Toggle("Hidden Folders", isOn: Binding(
+        HStack(spacing: 10) {
+            Toggle(isOn: Binding(
                 get: { vm.showHiddenFinderFiles },
                 set: { vm.setShowHiddenFinderFiles($0) }
-            ))
-            .toggleStyle(.checkbox)
-            .font(.system(size: 12, weight: .semibold))
+            )) {
+                Text("Hidden Folders")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
             .disabled(vm.isTogglingHiddenFiles)
             .help("Toggle Finder AppleShowAllFiles and restart Finder immediately (zero password prompts)")
+
+            Toggle(isOn: Binding(
+                get: { vm.edgeSnapEnabled },
+                set: { vm.setEdgeSnapEnabled($0) }
+            )) {
+                Text("Half Snap")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(vm.isTogglingEdgeSnap)
+            .help("Drag windows to left/right screen edge to snap half-screen (Windows 11 style, macOS 15+)")
 
             Button {
                 vm.showCubeFace(.snapshots, toggleIfSame: true)
