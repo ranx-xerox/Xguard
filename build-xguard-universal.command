@@ -1,0 +1,4641 @@
+#!/bin/zsh
+# Xguard Universal macOS .app & .pkg Builder (arm64 + x86_64)
+# Builds a true Universal Mach-O binary via swiftc + lipo, wraps Xguard.app,
+# and packages Xguard-Universal.pkg via pkgbuild + productbuild for any Mac.
+set -euo pipefail
+
+if ! command -v swiftc >/dev/null 2>&1 || ! command -v pkgbuild >/dev/null 2>&1; then
+  echo "Xcode Command Line Tools are required to compile Universal binaries."
+  echo "Run: xcode-select --install"
+  exit 1
+fi
+
+WORK_DIR="$(mktemp -d /tmp/xguard-build.XXXXXX)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+APP_NAME="Xguard"
+BUNDLE_ID="com.sequoia.depguard"
+VERSION="${SEQUOIA_BUILD_VERSION:-1.0.0}"
+BUILD_NUMBER="${SEQUOIA_BUILD_NUMBER:-1}"
+APP_DIR="$WORK_DIR/payload/Applications/$APP_NAME.app"
+PKG_SCRIPTS="$WORK_DIR/pkg-scripts"
+OUT_PKG="$HOME/Desktop/Xguard-Universal.pkg"
+
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$PKG_SCRIPTS"
+
+# 1. Native SwiftUI + AppKit GUI compiled for both Apple Silicon (arm64) and Intel (x86_64)
+cat <<'EOF_SWIFT' > "$WORK_DIR/main.swift"
+import AppKit
+import Combine
+import Foundation
+import Security
+import SwiftUI
+
+struct DepItem: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let manager: String
+    let installedVersion: String
+    let installedBuild: String?
+    let latestVersion: String
+    let latestBuild: String?
+    let isOutdated: Bool
+    let isPinned: Bool
+    let appPath: String?
+    let feedUrl: String?
+    let downloadUrl: String?
+    let homepageUrl: String?
+    let expectedSha256: String?
+    let masId: String?
+    let brokenReason: String?
+    let archLabel: String?
+}
+
+struct VendorCatalogEntry {
+    let version: String
+    let build: String?
+    let bundleShortVersion: String?
+    let bundleVersion: String?
+    let downloadUrl: String?
+    let homepage: String?
+    let sha256: String?
+    let supportsIntel: Bool
+    let supportsArm: Bool
+}
+
+final class SparkleParserDelegate: NSObject, XMLParserDelegate {
+    var bestVersion: String?
+    var bestBuild: String?
+    var bestUrl: String?
+    private var bestScore: Int = -1
+    private let currentOSVersion: String
+    private let allowPrerelease: Bool
+    private let requireArm64IfAvailable: Bool
+    private var currentElement = ""
+    private var currentTextBuffer = ""
+    private var currentItemShortVersion: String?
+    private var currentItemBuildVersion: String?
+    private var currentItemUrl: String?
+    private var currentItemUrlScore: Int = -1
+    private var currentItemMinOS: String?
+    private var currentItemMaxOS: String?
+    private var currentItemChannel: String?
+    private var currentItemOS: String?
+
+    #if arch(arm64)
+    private let isArm64Host = true
+    #else
+    private let isArm64Host = false
+    #endif
+
+    init(currentOSVersion: String, allowPrerelease: Bool = false, requireArm64IfAvailable: Bool = false) {
+        self.currentOSVersion = currentOSVersion
+        self.allowPrerelease = allowPrerelease
+        self.requireArm64IfAvailable = requireArm64IfAvailable
+    }
+
+    static func classifyArchKeywords(url: String, archAttr: String = "") -> (hasArm: Bool, hasIntel: Bool, hasUniversal: Bool) {
+        let lowerUrl = url.lowercased()
+        let lowerArch = archAttr.lowercased()
+        let combined = lowerArch + " " + lowerUrl
+        let hasUniversal = combined.contains("universal") || lowerArch.contains("all")
+        let hasArm = combined.range(of: "(?:arm64|aarch64|apple[-_]?silicon|applesilicon|[-_/]arm(?:[._/]|$)|[-_]m[1-4](?:[._/]|$))", options: .regularExpression) != nil
+        let hasIntel = combined.range(of: "(?:x86_64|x64|amd64|[-_/]intel(?:[._/]|$))", options: .regularExpression) != nil
+            || lowerArch.contains("intel")
+        return (hasArm, hasIntel, hasUniversal)
+    }
+
+    private func enclosureScore(url: String, archAttr: String) -> Int {
+        let lower = url.lowercased()
+        if lower.contains(".delta") || lower.contains("delta.") { return -10 }
+        if !allowPrerelease && (
+            lower.contains("-beta") || lower.contains("_beta") ||
+            lower.contains("-alpha") || lower.contains("_alpha") ||
+            lower.contains("-rc") || lower.contains("_rc") ||
+            lower.contains("nightly") || lower.contains("canary") ||
+            lower.contains("pretest") || lower.contains("snapshot")
+        ) {
+            return -10
+        }
+        let tags = Self.classifyArchKeywords(url: url, archAttr: archAttr)
+        let isExplicitUniversal = tags.hasUniversal || (tags.hasArm && tags.hasIntel)
+
+        if !isArm64Host {
+            // Intel (x86_64) host: reject ARM-only builds outright
+            if tags.hasArm && !isExplicitUniversal && !tags.hasIntel {
+                return -10
+            }
+            if tags.hasIntel { return 6 }
+            if isExplicitUniversal { return 5 }
+            return 1
+        } else {
+            // Apple Silicon (arm64) host
+            if tags.hasArm { return 6 }
+            if isExplicitUniversal { return 5 }
+            if tags.hasIntel && !isExplicitUniversal && !tags.hasArm {
+                return requireArm64IfAvailable ? -10 : -5
+            }
+            return 1
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        currentElement = elementName
+        currentTextBuffer = ""
+        if elementName == "item" {
+            currentItemShortVersion = nil
+            currentItemBuildVersion = nil
+            currentItemUrl = nil
+            currentItemUrlScore = -1
+            currentItemMinOS = nil
+            currentItemMaxOS = nil
+            currentItemChannel = nil
+            currentItemOS = nil
+        } else if elementName == "enclosure" {
+            let osAttr = (attributeDict["sparkle:os"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !osAttr.isEmpty && osAttr != "macos" && osAttr != "osx" {
+                return
+            }
+            if let chAttr = attributeDict["sparkle:channel"]?.trimmingCharacters(in: .whitespacesAndNewlines), !chAttr.isEmpty {
+                currentItemChannel = chAttr
+            }
+            let url = attributeDict["url"] ?? ""
+            let shortVer = (attributeDict["sparkle:shortVersionString"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let buildVer = (attributeDict["sparkle:version"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let encMin = attributeDict["sparkle:minimumSystemVersion"], !encMin.isEmpty {
+                currentItemMinOS = encMin
+            }
+            if let encMax = attributeDict["sparkle:maximumSystemVersion"], !encMax.isEmpty {
+                currentItemMaxOS = encMax
+            }
+            let lowerPath = (URL(string: url)?.path ?? url).lowercased()
+            let archAttr = attributeDict["sparkle:architecture"] ?? attributeDict["architecture"] ?? ""
+            let score = enclosureScore(url: url, archAttr: archAttr)
+            if url.hasPrefix("https://"), (lowerPath.hasSuffix(".zip") || lowerPath.hasSuffix(".dmg")), score >= 0, score >= currentItemUrlScore {
+                currentItemUrl = url
+                currentItemUrlScore = score
+                if !osAttr.isEmpty { currentItemOS = osAttr }
+                if !shortVer.isEmpty {
+                    currentItemShortVersion = shortVer
+                }
+                if !buildVer.isEmpty {
+                    currentItemBuildVersion = buildVer
+                }
+            }
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        currentTextBuffer += string
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let trimmed = currentTextBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        currentTextBuffer = ""
+        currentElement = ""
+
+        if !trimmed.isEmpty {
+            switch elementName {
+            case "sparkle:shortVersionString", "shortVersionString":
+                currentItemShortVersion = trimmed
+            case "sparkle:version", "version":
+                currentItemBuildVersion = trimmed
+            case "sparkle:minimumSystemVersion", "minimumSystemVersion":
+                currentItemMinOS = trimmed
+            case "sparkle:maximumSystemVersion", "maximumSystemVersion":
+                currentItemMaxOS = trimmed
+            case "sparkle:channel", "channel":
+                currentItemChannel = trimmed
+            default:
+                break
+            }
+        }
+
+        if elementName == "item", let url = currentItemUrl {
+            if let os = currentItemOS, !os.isEmpty, os != "macos" && os != "osx" {
+                return
+            }
+            let cleanShort = currentItemShortVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanBuild = currentItemBuildVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let chosenVer: String?
+            let chosenBuild: String?
+            if let s = cleanShort, !s.isEmpty {
+                chosenVer = s
+                chosenBuild = (cleanBuild?.isEmpty == false && cleanBuild != s) ? cleanBuild : nil
+            } else if let b = cleanBuild, !b.isEmpty {
+                chosenVer = b
+                chosenBuild = b
+            } else {
+                chosenVer = nil
+                chosenBuild = nil
+            }
+            guard let ver = chosenVer else { return }
+            if let ch = currentItemChannel?.lowercased(), !ch.isEmpty, ch != "release" && ch != "stable" && ch != "default" {
+                if !allowPrerelease { return }
+            }
+            if !allowPrerelease && DepItemCompare.isPrereleaseVersion(ver) {
+                return
+            }
+            if let minOs = currentItemMinOS, !minOs.isEmpty, DepItemCompare.compare(currentOSVersion, minOs) < 0 {
+                return
+            }
+            if let maxOs = currentItemMaxOS, !maxOs.isEmpty, DepItemCompare.compare(currentOSVersion, maxOs) > 0 {
+                return
+            }
+            var shouldReplace = false
+            if let curBest = bestVersion {
+                if DepItemCompare.isNewer(latest: ver, latestBuild: chosenBuild, thanInstalled: curBest, installedBuild: bestBuild, sourceIsCask: false, allowPrerelease: allowPrerelease) {
+                    shouldReplace = true
+                } else if DepItemCompare.compare(ver, curBest) == 0 && currentItemUrlScore > bestScore {
+                    shouldReplace = true
+                }
+            } else {
+                shouldReplace = true
+            }
+            if shouldReplace {
+                bestVersion = ver
+                bestBuild = chosenBuild
+                bestUrl = url
+                bestScore = currentItemUrlScore
+            }
+        }
+    }
+}
+
+enum DepItemCompare {
+    static func isPlaceholder(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.isEmpty || s == "unknown" || s == "none" || s == "n/a" || s == "(null)" || s == "latest" || s == ":latest" {
+            return true
+        }
+        if s.contains("${") || s.contains("$(") {
+            return true
+        }
+        let stripped = s.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: "-", with: "").replacingOccurrences(of: "_", with: "")
+        if !stripped.isEmpty && stripped.allSatisfy({ $0 == "0" }) {
+            return true
+        }
+        return false
+    }
+
+    static func isPrereleaseVersion(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.isEmpty { return false }
+        if s.range(of: "(?:^|[._-])(alpha|beta|rc|pre|pretest|preview|canary|nightly|snapshot|dev|insider|insiders|experimental|tip|eap)(?:[0-9._-]|$)", options: .regularExpression) != nil {
+            return true
+        }
+        if s.range(of: "^[0-9]+(?:\\.[0-9]+)+(?:a|b|rc)[0-9]+$", options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    static func splitVersion(_ raw: String) -> (core: String, build: String?) {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("version ") {
+            s = String(s.dropFirst(8)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if s.lowercased().hasPrefix("v"), s.count > 1 {
+            let second = s[s.index(after: s.startIndex)]
+            if second.isNumber {
+                s = String(s.dropFirst())
+            }
+        }
+
+        var buildPart: String? = nil
+
+        // Extract trailing parenthesized build like "1.2.3 (4567)" or "1.2.3 (build 4567)"
+        if let parenRange = s.range(of: "\\s*\\((?:build\\s*)?([0-9][0-9.]*)\\)$", options: [.regularExpression, .caseInsensitive]) {
+            let matched = String(s[parenRange])
+            let digits = matched.filter { $0.isNumber || $0 == "." }
+            if !digits.isEmpty {
+                buildPart = digits
+            }
+            s.removeSubrange(parenRange)
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let commaIdx = s.firstIndex(of: ",") {
+            let left = String(s[..<commaIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(s[s.index(after: commaIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            s = left
+            if buildPart == nil && !right.isEmpty && right.allSatisfy({ $0.isNumber || $0 == "." }) {
+                buildPart = right
+            }
+        }
+
+        if let plusIdx = s.firstIndex(of: "+") {
+            let left = String(s[..<plusIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(s[s.index(after: plusIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            s = left
+            if buildPart == nil && !right.isEmpty && right.allSatisfy({ $0.isNumber || $0 == "." }) {
+                buildPart = right
+            }
+        }
+
+        if let dashIdx = s.firstIndex(of: "-") {
+            let left = String(s[..<dashIdx])
+            let right = String(s[s.index(after: dashIdx)...])
+            if left.contains(".") {
+                s = left
+                if buildPart == nil && !right.isEmpty && right.allSatisfy({ $0.isNumber }) {
+                    buildPart = right
+                }
+            }
+        }
+
+        // Strip compact prerelease suffix like 162.0b3 -> 162.0 so 162.0b3 < 162.0
+        if let compactPre = s.range(of: "(?:a|b|rc)[0-9]+$", options: [.regularExpression, .caseInsensitive]) {
+            s.removeSubrange(compactPre)
+        }
+
+        // Strip trailing git hex hash like _abc123f if present
+        if let range = s.range(of: "[-_](?:g)?[0-9a-fA-F]{6,}$", options: .regularExpression) {
+            s.removeSubrange(range)
+        }
+        return (s, buildPart)
+    }
+
+    static func compare(_ a: String, _ b: String) -> Int {
+        let ca = splitVersion(a).core
+        let cb = splitVersion(b).core
+        let pa = ca.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        let pb = cb.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        let n = max(pa.count, pb.count)
+        for i in 0..<n {
+            let va = i < pa.count ? pa[i] : 0
+            let vb = i < pb.count ? pb[i] : 0
+            if va < vb { return -1 }
+            if va > vb { return 1 }
+        }
+        let preA = isPrereleaseVersion(a)
+        let preB = isPrereleaseVersion(b)
+        if preA != preB {
+            return preA ? -1 : 1
+        }
+        return 0
+    }
+
+    static func compatibleBuilds(_ lb: String, _ ib: String, core: String) -> Bool {
+        if isPlaceholder(lb) || isPlaceholder(ib) { return false }
+        // Ignore generic boilerplate CFBundleVersion values ("1", "1.0") unless core itself is 1.x
+        if (ib == "1" || ib == "1.0") && !core.hasPrefix("1.") && lb != "1" && lb != "2" {
+            return false
+        }
+        // Ignore comparing identical marketing version as build ("4.2.1") against a dotless build integer ("40201")
+        let lbHasDot = lb.contains(".")
+        let ibHasDot = ib.contains(".")
+        if lbHasDot != ibHasDot {
+            return false
+        }
+        if !lbHasDot && !ibHasDot {
+            // Avoid comparing YYYYMMDD dates (8+ digits) against short build counters (<= 4 digits)
+            if (lb.count >= 8 && ib.count <= 4) || (ib.count >= 8 && lb.count <= 4) {
+                return false
+            }
+            if let li = Int(lb), let ii = Int(ib), li > 0, ii > 0 {
+                if li > ii * 50 && ii < 1000 && li > 100000 { return false }
+            }
+        }
+        return true
+    }
+
+    static func isNewer(
+        latest: String,
+        latestBuild: String?,
+        thanInstalled installed: String,
+        installedBuild: String?,
+        sourceIsCask: Bool = false,
+        allowPrerelease: Bool = false
+    ) -> Bool {
+        if isPlaceholder(latest) || isPlaceholder(installed) {
+            return false
+        }
+        let installedIsPre = isPrereleaseVersion(installed)
+        if !allowPrerelease && !installedIsPre && isPrereleaseVersion(latest) {
+            return false
+        }
+
+        let l = splitVersion(latest)
+        let i = splitVersion(installed)
+        let effLatestBuild = latestBuild ?? l.build
+        let effInstalledBuild = installedBuild ?? i.build
+
+        // If CFBundleVersion on disk already matches latest (e.g., short="1.73.91", build="1.73.91.104" or "104")
+        if let ib = effInstalledBuild, !isPlaceholder(ib) {
+            if compare(l.core, ib) == 0 {
+                if let lb = effLatestBuild, !isPlaceholder(lb), compatibleBuilds(lb, ib, core: l.core) {
+                    return compare(lb, ib) > 0
+                }
+                return false
+            }
+            if !i.core.isEmpty && compare(l.core, i.core + "." + ib) == 0 {
+                return false
+            }
+        }
+
+        // Avoid falsely comparing a dotless integer build (e.g. "50095") against a dotted marketing version ("7.0.7")
+        if !l.core.contains(".") && i.core.contains(".") && l.core.allSatisfy({ $0.isNumber }) {
+            if let ib = effInstalledBuild, !isPlaceholder(ib), ib.allSatisfy({ $0.isNumber }) {
+                return (Int(l.core) ?? 0) > (Int(ib) ?? 0)
+            }
+            return false
+        }
+
+        let coreCmp = compare(latest, installed)
+        if coreCmp > 0 { return true }
+        if coreCmp < 0 { return false }
+
+        // Marketing versions are identical: only compare builds for native Sparkle feeds (not Homebrew Cask comma suffixes)
+        if !sourceIsCask, let lb = effLatestBuild, let ib = effInstalledBuild, compatibleBuilds(lb, ib, core: l.core) {
+            return compare(lb, ib) > 0
+        }
+        return false
+    }
+}
+
+enum CubeFace: Int, Equatable {
+    case main = 0
+    case updates = 1
+    case about = 2
+}
+
+struct SelfUpdateAuditRow: Identifiable {
+    let id = UUID()
+    let label: String
+    let detail: String
+    let isWarning: Bool
+}
+
+final class UpdaterViewModel: ObservableObject {
+    @Published var items: [DepItem] = []
+    @Published var isScanning = false
+    @Published var isUpdating = false
+    @Published var updatingId: String? = nil
+    @Published var failedIds: Set<String> = []
+    @Published var statusMessage = "Ready to scan non-Apple apps on this Mac."
+    @Published var logOutput = ""
+    @Published var showLog = false
+    @Published var isNightMode: Bool = UserDefaults.standard.bool(forKey: "SequoiaGuardNightMode")
+    @Published var activeCubeFace: CubeFace = .main
+    @Published var cubeForward: Bool = true
+    @Published var isCheckingSelfUpdate: Bool = false
+    @Published var selfUpdateRows: [SelfUpdateAuditRow] = []
+    @Published var selfUpdateCheckedAt: String? = nil
+    @Published var selfSignedOk: Bool = true
+    @Published var pendingReleaseVer: String? = nil
+    @Published var pendingReleaseUrl: String? = nil
+    @Published var pendingReleaseIsPkg: Bool = false
+    @Published var pendingReleaseUseAuth: Bool = false
+    @Published var pendingReleasePage: String = ""
+    @Published var pendingNeedsToken: Bool = false
+
+    private let includeHomebrew = false
+    private let includeMas = true
+    private let scheduledLogRelPath = "Library/Logs/sequoiaguard.log"
+    private let nightModeStorageKey = "SequoiaGuardNightMode"
+    private let lsRegisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+    private var dirWatcherSources: [DispatchSourceFileSystemObject] = []
+    private var autoScanDebounceWorkItem: DispatchWorkItem?
+    private var periodicScanTimer: Timer?
+    private var autoWatchStarted = false
+    private var pendingAutoRescan = false
+
+    deinit {
+        for src in dirWatcherSources {
+            src.cancel()
+        }
+        dirWatcherSources.removeAll()
+        periodicScanTimer?.invalidate()
+        autoScanDebounceWorkItem?.cancel()
+    }
+
+    func clearAllCaches() {
+        URLCache.shared.removeAllCachedResponses()
+        cachedStableCatalog.removeAll()
+        cachedPrereleaseCatalog.removeAll()
+        cachedVendorCatalogAt = nil
+    }
+
+    func startAutoScanWatchers() {
+        guard !autoWatchStarted else { return }
+        autoWatchStarted = true
+
+        let watchedDirs = [
+            "/Applications",
+            homePath("Applications"),
+            "/opt/homebrew/Caskroom",
+            "/usr/local/Caskroom"
+        ]
+        for dir in watchedDirs where FileManager.default.fileExists(atPath: dir) {
+            let fd = open(dir, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .delete, .rename, .extend],
+                queue: DispatchQueue.global(qos: .utility)
+            )
+            src.setEventHandler { [weak self] in
+                self?.scheduleAutoRescan()
+            }
+            src.setCancelHandler {
+                close(fd)
+            }
+            src.resume()
+            dirWatcherSources.append(src)
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.periodicScanTimer?.invalidate()
+            self.periodicScanTimer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
+                self?.scanDependencies(forceRefresh: true)
+            }
+        }
+    }
+
+    private func scheduleAutoRescan() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.isScanning || self.isUpdating {
+                self.pendingAutoRescan = true
+                return
+            }
+            self.autoScanDebounceWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.scanDependencies(forceRefresh: true)
+            }
+            self.autoScanDebounceWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
+        }
+    }
+
+    func toggleNightMode() {
+        isNightMode.toggle()
+        UserDefaults.standard.set(isNightMode, forKey: nightModeStorageKey)
+        NSApp?.appearance = NSAppearance(named: isNightMode ? .darkAqua : .aqua)
+    }
+
+    func showCubeFace(_ target: CubeFace, toggleIfSame: Bool = false) {
+        let resolved: CubeFace = (toggleIfSame && activeCubeFace == target) ? .main : target
+        guard activeCubeFace != resolved else {
+            if resolved == .updates && selfUpdateRows.isEmpty && !isCheckingSelfUpdate {
+                checkSelfUpdatesAndSecurity()
+            }
+            return
+        }
+        let nextForward: Bool
+        if resolved == .main {
+            nextForward = false
+        } else if activeCubeFace == .main {
+            nextForward = true
+        } else {
+            nextForward = resolved.rawValue > activeCubeFace.rawValue
+        }
+        cubeForward = nextForward
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            withAnimation(.easeInOut(duration: 0.36)) {
+                self.activeCubeFace = resolved
+            }
+            if resolved == .updates && self.selfUpdateRows.isEmpty && !self.isCheckingSelfUpdate {
+                self.checkSelfUpdatesAndSecurity()
+            }
+        }
+    }
+
+    func loadScheduledLogIfNeeded() {
+        let fullPath = homePath(scheduledLogRelPath)
+        guard FileManager.default.fileExists(atPath: fullPath),
+              let content = try? String(contentsOfFile: fullPath, encoding: .utf8),
+              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        let lines = content.components(separatedBy: .newlines).suffix(80).joined(separator: "\n")
+        if logOutput.isEmpty {
+            logOutput = "[Scheduled Log: ~/" + scheduledLogRelPath + "]\n" + lines
+        }
+    }
+
+    private let envPath: String = {
+        #if arch(arm64)
+        return "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        #else
+        return "/usr/local/bin:/usr/local/sbin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        #endif
+    }()
+
+    private func homePath(_ rel: String) -> String {
+        NSHomeDirectory() + "/" + rel
+    }
+
+    private func runShell(_ command: String) -> (status: Int32, stdout: String, stderr: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-c", command]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = envPath + ":" + homePath(".local/bin") + ":" + homePath(".cargo/bin") + ":" + (env["PATH"] ?? "")
+        process.environment = env
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        do {
+            try process.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (
+                process.terminationStatus,
+                String(data: outData, encoding: .utf8) ?? "",
+                String(data: errData, encoding: .utf8) ?? ""
+            )
+        } catch {
+            return (1, "", error.localizedDescription)
+        }
+    }
+
+    private func shellEscape(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func teamIdentifier(at appPath: String) -> String {
+        let res = runShell("codesign -dv --verbose=4 " + shellEscape(appPath))
+        for line in res.stderr.components(separatedBy: .newlines) {
+            if line.hasPrefix("TeamIdentifier=") {
+                return line.replacingOccurrences(of: "TeamIdentifier=", with: "").trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return ""
+    }
+
+    private let defaultPinnedApps: Set<String> = []
+    private let pinnedStorageKey = "SequoiaGuardPinnedApps"
+
+    private lazy var currentOSVersion: String = {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    }()
+
+    private func loadPinnedSet() -> Set<String> {
+        if let saved = UserDefaults.standard.stringArray(forKey: pinnedStorageKey) {
+            return Set(saved.map { $0.lowercased() })
+        }
+        return defaultPinnedApps
+    }
+
+    func togglePin(_ item: DepItem) {
+        var current = loadPinnedSet()
+        let key = item.name.lowercased()
+        if current.contains(key) {
+            current.remove(key)
+        } else {
+            current.insert(key)
+        }
+        UserDefaults.standard.set(Array(current), forKey: pinnedStorageKey)
+        items = items.map { entry in
+            guard entry.id == item.id else { return entry }
+            return DepItem(
+                id: entry.id,
+                name: entry.name,
+                manager: entry.manager,
+                installedVersion: entry.installedVersion,
+                installedBuild: entry.installedBuild,
+                latestVersion: entry.latestVersion,
+                latestBuild: entry.latestBuild,
+                isOutdated: entry.isOutdated,
+                isPinned: current.contains(key),
+                appPath: entry.appPath,
+                feedUrl: entry.feedUrl,
+                downloadUrl: entry.downloadUrl,
+                homepageUrl: entry.homepageUrl,
+                expectedSha256: entry.expectedSha256,
+                masId: entry.masId,
+                brokenReason: entry.brokenReason,
+                archLabel: entry.archLabel
+            )
+        }
+    }
+
+    private var cachedStableCatalog: [String: VendorCatalogEntry] = [:]
+    private var cachedPrereleaseCatalog: [String: VendorCatalogEntry] = [:]
+    private var cachedVendorCatalogAt: Date? = nil
+
+    private func macosBaseVariationKey() -> String {
+        let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        switch major {
+        case 27...: return "golden_gate"
+        case 26: return "tahoe"
+        case 15: return "sequoia"
+        case 14: return "sonoma"
+        case 13: return "ventura"
+        case 12: return "monterey"
+        default: return "sequoia"
+        }
+    }
+
+    private func macosVariationKey() -> String {
+        let base = macosBaseVariationKey()
+        #if arch(arm64)
+        return "arm64_" + base
+        #else
+        return base
+        #endif
+    }
+
+    private func normalizeAppKey(_ s: String) -> String {
+        let lower = s.lowercased()
+        let base = lower.hasSuffix(".app") ? String(lower.dropLast(4)) : lower
+        return String(base.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    private func plistString(_ dict: [String: Any], _ key: String) -> String {
+        if let s = dict[key] as? String {
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let n = dict[key] as? NSNumber {
+            return n.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    private func readRawPlistDict(atPath path: String) -> [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: path),
+              !data.isEmpty,
+              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return nil
+        }
+        return dict
+    }
+
+    private func readLocalizedInfoPlistVersion(appPath: String) -> String {
+        // Read directly from disk (never Foundation.Bundle, which caches stale Info.plist metadata in memory)
+        let resDir = appPath + "/Contents/Resources"
+        if let langs = try? FileManager.default.contentsOfDirectory(atPath: resDir) {
+            for lproj in ["en.lproj", "English.lproj", "Base.lproj"] + langs.filter({ $0.hasSuffix(".lproj") }) {
+                let stringsPath = resDir + "/" + lproj + "/InfoPlist.strings"
+                if let dict = readRawPlistDict(atPath: stringsPath) {
+                    let s1 = plistString(dict, "CFBundleShortVersionString")
+                    if !DepItemCompare.isPlaceholder(s1) { return s1 }
+                    let s2 = plistString(dict, "CFBundleVersion")
+                    if !DepItemCompare.isPlaceholder(s2) { return s2 }
+                    let infoStr = plistString(dict, "CFBundleGetInfoString")
+                    if let range = infoStr.range(of: "\\d+(?:\\.\\d+)+", options: .regularExpression) {
+                        let candidate = String(infoStr[range])
+                        if !DepItemCompare.isPlaceholder(candidate) { return candidate }
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
+    private func extractInstalledVersionInfo(appPath: String, info: [String: Any], brewInstalledHint: String? = nil) -> (version: String, build: String?) {
+        let shortRaw = plistString(info, "CFBundleShortVersionString")
+        let buildRaw = plistString(info, "CFBundleVersion")
+        let validShort = DepItemCompare.isPlaceholder(shortRaw) ? "" : shortRaw
+        let validBuild = DepItemCompare.isPlaceholder(buildRaw) ? "" : buildRaw
+
+        var ver = validShort
+        if ver.isEmpty {
+            ver = readLocalizedInfoPlistVersion(appPath: appPath)
+        }
+        if ver.isEmpty {
+            for altKey in ["CFBundleLongVersionString", "Version", "ProductVersion"] {
+                let alt = plistString(info, altKey)
+                if !DepItemCompare.isPlaceholder(alt) {
+                    ver = alt
+                    break
+                }
+            }
+        }
+        if ver.isEmpty && !validBuild.isEmpty {
+            ver = validBuild
+        }
+        if ver.isEmpty {
+            let infoStr = plistString(info, "CFBundleGetInfoString")
+            if let range = infoStr.range(of: "\\d+(?:\\.\\d+)+", options: .regularExpression) {
+                let candidate = String(infoStr[range])
+                if !DepItemCompare.isPlaceholder(candidate) {
+                    ver = candidate
+                }
+            }
+        }
+        if ver.isEmpty, let hint = brewInstalledHint, !DepItemCompare.isPlaceholder(hint) {
+            ver = hint
+        }
+        if ver.isEmpty {
+            let mdRes = runShell("mdls -name kMDItemVersion -raw " + shellEscape(appPath) + " 2>/dev/null")
+            let md = mdRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !DepItemCompare.isPlaceholder(md) {
+                ver = md
+            }
+        }
+        let finalVer = ver.isEmpty ? "Unknown" : ver
+        let finalBuild = (!validBuild.isEmpty && validBuild != finalVer) ? validBuild : DepItemCompare.splitVersion(finalVer).build
+        return (finalVer, finalBuild)
+    }
+
+    private func extractHomepageFromPlist(_ info: [String: Any]) -> String? {
+        for key in ["Homepage", "VendorURL", "SUHomepageURL", "NSHumanReadableCopyright", "CFBundleGetInfoString"] {
+            let raw = plistString(info, key)
+            guard !raw.isEmpty else { continue }
+            if let range = raw.range(of: "https?://[^\\s\"'>)\\]]+", options: .regularExpression) {
+                let candidate = String(raw[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;"))
+                if URL(string: candidate)?.host != nil {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractCaskArtifactTargets(_ art: [String: Any]) -> [String] {
+        var targets: [String] = []
+        for kind in ["app", "suite"] {
+            if let arr = art[kind] as? [Any] {
+                for item in arr {
+                    if let s = item as? String {
+                        targets.append(s)
+                    } else if let d = item as? [String: Any], let target = d["target"] as? String {
+                        targets.append(target)
+                    }
+                }
+            }
+        }
+        return targets
+    }
+
+    private func checkCaskCompatibility(_ cask: [String: Any], variation: [String: Any]?, rawUrl: String) -> (ok: Bool, supportsIntel: Bool, supportsArm: Bool) {
+        let dep = (variation?["depends_on"] as? [String: Any]) ?? (cask["depends_on"] as? [String: Any])
+        if let mac = dep?["macos"] as? [String: Any] {
+            if let gte = mac[">="] as? [String], let req = gte.first, DepItemCompare.compare(currentOSVersion, req) < 0 {
+                return (false, false, false)
+            }
+            if let gt = mac[">"] as? [String], let req = gt.first, DepItemCompare.compare(currentOSVersion, req) <= 0 {
+                return (false, false, false)
+            }
+            if let lte = mac["<="] as? [String], let req = lte.first, DepItemCompare.compare(currentOSVersion, req) > 0 {
+                return (false, false, false)
+            }
+            if let eq = mac["=="] as? [String], !eq.isEmpty {
+                let currentMajor = String(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+                let matched = eq.contains { $0 == currentMajor || DepItemCompare.compare(currentOSVersion, $0) == 0 }
+                if !matched {
+                    return (false, false, false)
+                }
+            }
+        }
+
+        var supportsIntel = true
+        var supportsArm = true
+        if let archList = dep?["arch"] as? [[String: Any]], !archList.isEmpty {
+            let types = archList.compactMap { ($0["type"] as? String)?.lowercased() }
+            if !types.isEmpty {
+                supportsIntel = types.contains("intel")
+                supportsArm = types.contains("arm")
+            }
+        }
+
+        let tags = SparkleParserDelegate.classifyArchKeywords(url: rawUrl)
+        let isExplicitUni = tags.hasUniversal || (tags.hasArm && tags.hasIntel)
+        if tags.hasArm && !isExplicitUni && !tags.hasIntel {
+            supportsIntel = false
+        } else if tags.hasIntel && !isExplicitUni && !tags.hasArm {
+            supportsArm = false
+        }
+
+        #if arch(x86_64)
+        if !supportsIntel {
+            return (false, false, supportsArm)
+        }
+        #endif
+        return (true, supportsIntel, supportsArm)
+    }
+
+    private func fetchVendorCatalog(forceRefresh: Bool = false) -> (stable: [String: VendorCatalogEntry], prerelease: [String: VendorCatalogEntry]) {
+        if !forceRefresh, let fetchedAt = cachedVendorCatalogAt, Date().timeIntervalSince(fetchedAt) < 600, !cachedStableCatalog.isEmpty {
+            return (cachedStableCatalog, cachedPrereleaseCatalog)
+        }
+        guard let url = URL(string: "https://formulae.brew.sh/api/cask.json") else { return ([:], [:]) }
+        var stableMap: [String: VendorCatalogEntry] = [:]
+        var preMap: [String: VendorCatalogEntry] = [:]
+        let sem = DispatchSemaphore(value: 0)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
+        req.setValue("Xguard/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            defer { sem.signal() }
+            guard let data = data,
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                return
+            }
+            let varKey = self.macosVariationKey()
+            let baseVarKey = self.macosBaseVariationKey()
+            for c in arr {
+                if (c["deprecated"] as? Bool) == true || (c["disabled"] as? Bool) == true { continue }
+                let token = (c["token"] as? String) ?? ""
+                let tokenLower = token.lowercased()
+
+                let variations = c["variations"] as? [String: [String: Any]]
+                let v = variations?[varKey] ?? (baseVarKey != varKey ? variations?[baseVarKey] : nil)
+                let rawUrl = (v?["url"] as? String) ?? (c["url"] as? String) ?? ""
+                let compat = self.checkCaskCompatibility(c, variation: v, rawUrl: rawUrl)
+                if !compat.ok { continue }
+
+                let rawVer = (v?["version"] as? String) ?? (c["version"] as? String) ?? ""
+                let split = DepItemCompare.splitVersion(rawVer)
+                let cleanVer = DepItemCompare.isPlaceholder(split.core) ? "" : split.core
+                let bShort = (v?["bundle_short_version"] as? String) ?? (c["bundle_short_version"] as? String)
+                let bVer = (v?["bundle_version"] as? String) ?? (c["bundle_version"] as? String)
+
+                // Treat ALL @-channel/legacy tokens (e.g. @pretest, @beta, @rc, @lts, @1..@26), prerelease suffixes, and prerelease versions as non-stable
+                let isPre = tokenLower.contains("@")
+                    || tokenLower.hasSuffix("-beta")
+                    || tokenLower.hasSuffix("-alpha")
+                    || tokenLower.hasSuffix("-rc")
+                    || tokenLower.hasSuffix("-pre")
+                    || tokenLower.hasSuffix("-pretest")
+                    || tokenLower.hasSuffix("-preview")
+                    || tokenLower.hasSuffix("-nightly")
+                    || tokenLower.hasSuffix("-dev")
+                    || tokenLower.hasSuffix("-canary")
+                    || tokenLower.hasSuffix("-snapshot")
+                    || tokenLower.hasSuffix("-insider")
+                    || tokenLower.hasSuffix("-insiders")
+                    || DepItemCompare.isPrereleaseVersion(rawVer)
+
+                let rawSha = (v?["sha256"] as? String) ?? (c["sha256"] as? String)
+                let sha = (rawSha?.count == 64) ? rawSha : nil
+                let homepage = c["homepage"] as? String
+                let dlUrl: String? = (rawUrl.hasPrefix("https://") && !rawUrl.lowercased().hasSuffix(".pkg")) ? rawUrl : nil
+                if cleanVer.isEmpty && homepage == nil { continue }
+
+                let entry = VendorCatalogEntry(
+                    version: cleanVer,
+                    build: split.build,
+                    bundleShortVersion: bShort,
+                    bundleVersion: bVer,
+                    downloadUrl: dlUrl,
+                    homepage: homepage,
+                    sha256: sha,
+                    supportsIntel: compat.supportsIntel,
+                    supportsArm: compat.supportsArm
+                )
+                var exactAppKeys: [String] = []
+                var appBaseNorms: [String] = []
+                if let artifacts = c["artifacts"] as? [[String: Any]] {
+                    for art in artifacts {
+                        for appFile in self.extractCaskArtifactTargets(art) {
+                            let base = URL(fileURLWithPath: appFile).lastPathComponent.lowercased()
+                            if base.hasSuffix(".app") {
+                                exactAppKeys.append("app:" + base)
+                                let nk = self.normalizeAppKey(base)
+                                if !nk.isEmpty { appBaseNorms.append(nk) }
+                            }
+                        }
+                    }
+                }
+                var secondaryKeys: [String] = []
+                for nk in appBaseNorms {
+                    secondaryKeys.append("norm:" + nk)
+                }
+                if let names = c["name"] as? [String] {
+                    for n in names {
+                        secondaryKeys.append("name:" + n.lowercased())
+                        let nk = self.normalizeAppKey(n)
+                        if !nk.isEmpty && (appBaseNorms.isEmpty || appBaseNorms.contains(nk)) {
+                            secondaryKeys.append("norm:" + nk)
+                        }
+                    }
+                }
+                if !tokenLower.isEmpty {
+                    secondaryKeys.append("token:" + tokenLower)
+                    let nk = self.normalizeAppKey(tokenLower)
+                    if !nk.isEmpty && (appBaseNorms.isEmpty || appBaseNorms.contains(nk)) {
+                        secondaryKeys.append("norm:" + nk)
+                    }
+                }
+                let preferToken = !appBaseNorms.isEmpty && appBaseNorms.contains(self.normalizeAppKey(tokenLower))
+                for key in exactAppKeys + secondaryKeys {
+                    if isPre {
+                        if preMap[key] == nil || preferToken { preMap[key] = entry }
+                    } else {
+                        if stableMap[key] == nil || preferToken { stableMap[key] = entry }
+                    }
+                }
+            }
+        }.resume()
+        _ = sem.wait(timeout: .now() + 16)
+        if !stableMap.isEmpty {
+            cachedStableCatalog = stableMap
+            cachedPrereleaseCatalog = preMap
+            cachedVendorCatalogAt = Date()
+        }
+        return (stableMap, preMap)
+    }
+
+    private func checkSparkleFeed(_ feedUrlString: String, allowPrerelease: Bool = false, requireArm64IfAvailable: Bool = false) -> (version: String, build: String?, downloadUrl: String)? {
+        guard let url = URL(string: feedUrlString), url.scheme == "https" else { return nil }
+        var result: (String, String?, String)?
+        let sem = DispatchSemaphore(value: 0)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 9)
+        req.setValue("Xguard/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            defer { sem.signal() }
+            guard let data = data else { return }
+            let delegate = SparkleParserDelegate(
+                currentOSVersion: self.currentOSVersion,
+                allowPrerelease: allowPrerelease,
+                requireArm64IfAvailable: requireArm64IfAvailable
+            )
+            let parser = XMLParser(data: data)
+            parser.delegate = delegate
+            if parser.parse(), let ver = delegate.bestVersion, let dl = delegate.bestUrl {
+                result = (ver, delegate.bestBuild, dl)
+            }
+        }.resume()
+        _ = sem.wait(timeout: .now() + 10)
+        return result
+    }
+
+    private func unregisterFromLaunchServices(_ appPath: String) {
+        if FileManager.default.fileExists(atPath: lsRegisterPath) {
+            _ = runShell(shellEscape(lsRegisterPath) + " -u " + shellEscape(appPath) + " >/dev/null 2>&1 || true")
+        }
+    }
+
+    private func refreshLaunchServicesAndTouch(_ appPath: String) {
+        _ = runShell("touch " + shellEscape(appPath) + " >/dev/null 2>&1 || true")
+        if FileManager.default.fileExists(atPath: lsRegisterPath) {
+            _ = runShell(shellEscape(lsRegisterPath) + " -f -R -trusted " + shellEscape(appPath) + " >/dev/null 2>&1 || true")
+        }
+    }
+
+    private func hasMissingAppResources(appPath: String, info: [String: Any]) -> Bool {
+        let fm = FileManager.default
+        let resDir = appPath + "/Contents/Resources"
+        let iconFile = plistString(info, "CFBundleIconFile")
+        let iconName = plistString(info, "CFBundleIconName")
+        let expectsIcon = !iconFile.isEmpty || !iconName.isEmpty
+        guard expectsIcon else { return false }
+
+        let resEntries = (try? fm.contentsOfDirectory(atPath: resDir)) ?? []
+        let hasAssetsCar = fm.fileExists(atPath: resDir + "/Assets.car")
+        let hasAnyIcns = resEntries.contains { $0.lowercased().hasSuffix(".icns") }
+        if !hasAssetsCar && !hasAnyIcns {
+            let sigDir = appPath + "/Contents/_CodeSignature"
+            if fm.fileExists(atPath: sigDir) {
+                let cs = runShell("codesign --verify " + shellEscape(appPath) + " >/dev/null 2>&1")
+                if cs.status != 0 {
+                    return true
+                }
+            }
+            return resEntries.isEmpty
+        }
+        return false
+    }
+
+    private func readUInt32BE(_ d: Data, at offset: Int) -> UInt32 {
+        (UInt32(d[offset]) << 24) | (UInt32(d[offset + 1]) << 16) | (UInt32(d[offset + 2]) << 8) | UInt32(d[offset + 3])
+    }
+
+    private func readUInt32LE(_ d: Data, at offset: Int) -> UInt32 {
+        UInt32(d[offset]) | (UInt32(d[offset + 1]) << 8) | (UInt32(d[offset + 2]) << 16) | (UInt32(d[offset + 3]) << 24)
+    }
+
+    private func cpuName(for cpuType: UInt32) -> String? {
+        switch cpuType {
+        case 0x01000007: return "x86_64"
+        case 0x0100000C, 0x0200000C: return "arm64"
+        case 0x00000007: return "i386"
+        default: return nil
+        }
+    }
+
+    private func detectBinaryArchs(executablePath: String) -> Set<String> {
+        let resolved = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().path
+        guard let fh = FileHandle(forReadingAtPath: resolved) else { return [] }
+        defer { try? fh.close() }
+        let header = fh.readData(ofLength: 4096)
+        if header.count >= 2 && header[0] == 0x23 && header[1] == 0x21 {
+            // "#!" script launcher
+            return ["x86_64", "arm64"]
+        }
+        guard header.count >= 8 else { return [] }
+        let magicBE = readUInt32BE(header, at: 0)
+        let magicLE = readUInt32LE(header, at: 0)
+        var archs: Set<String> = []
+
+        if magicBE == 0xCAFEBABE || magicBE == 0xCAFEBABF {
+            let nfat = min(Int(readUInt32BE(header, at: 4)), 16)
+            let stride = (magicBE == 0xCAFEBABF) ? 32 : 20
+            for i in 0..<nfat {
+                let off = 8 + i * stride
+                guard off + 4 <= header.count else { break }
+                if let name = cpuName(for: readUInt32BE(header, at: off)) {
+                    archs.insert(name)
+                }
+            }
+        } else if magicLE == 0xFEEDFACF || magicLE == 0xFEEDFACE {
+            if let name = cpuName(for: readUInt32LE(header, at: 4)) {
+                archs.insert(name)
+            }
+        } else if magicBE == 0xFEEDFACF || magicBE == 0xFEEDFACE {
+            if let name = cpuName(for: readUInt32BE(header, at: 4)) {
+                archs.insert(name)
+            }
+        }
+        if archs.isEmpty {
+            let res = runShell("lipo -archs " + shellEscape(resolved) + " 2>/dev/null")
+            archs = Set(res.stdout.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        }
+        return archs
+    }
+
+    private func archDisplayLabel(for archs: Set<String>) -> String? {
+        if archs.contains("arm64") && archs.contains("x86_64") { return "Universal" }
+        if archs.contains("arm64") { return "Apple Silicon" }
+        if archs.contains("x86_64") {
+            #if arch(arm64)
+            return "Intel (Rosetta)"
+            #else
+            return "Intel"
+            #endif
+        }
+        return nil
+    }
+
+    private func discoverAppBundles() -> (validPaths: [String], lockedBroken: [String: String], archsByPath: [String: Set<String>], cleanedNotes: [String]) {
+        let fm = FileManager.default
+        let roots = ["/Applications", homePath("Applications")]
+        let skipSubdirs: Set<String> = ["Trash", ".Trash", "Backups", "Previous Systems"]
+        var validPaths: [String] = []
+        var lockedBroken: [String: String] = [:]
+        var archsByPath: [String: Set<String>] = [:]
+        var seenResolved: Set<String> = []
+        var cleanedNotes: [String] = []
+
+        func handleGhostStub(path: String, reason: String) {
+            do {
+                try fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+                unregisterFromLaunchServices(path)
+                cleanedNotes.append("Trashed \(reason): \(URL(fileURLWithPath: path).lastPathComponent)")
+            } catch {
+                unregisterFromLaunchServices(path)
+                lockedBroken[path] = "\(reason) — protected on disk; click Clean Up"
+                cleanedNotes.append("Found locked \(reason) at \(path) (click Clean Up to remove with admin permission)")
+            }
+        }
+
+        func inspectDir(_ dir: String, depth: Int) {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return }
+            for entry in entries {
+                if entry.hasPrefix(".") { continue }
+                let fullPath = dir + "/" + entry
+                if entry.hasSuffix(".app") {
+                    // Check for dangling symlink (target deleted on disk)
+                    if let attrs = try? fm.attributesOfItem(atPath: fullPath),
+                       (attrs[.type] as? FileAttributeType) == .typeSymbolicLink,
+                       !fm.fileExists(atPath: fullPath) {
+                        handleGhostStub(path: fullPath, reason: "dangling app symlink")
+                        continue
+                    }
+
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue else { continue }
+                    let resolved = URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().path
+                    guard !seenResolved.contains(resolved) else { continue }
+
+                    let contentsDir = fullPath + "/Contents"
+                    let plistPath = fullPath + "/Contents/Info.plist"
+                    let hasWrapper = fm.fileExists(atPath: fullPath + "/Wrapper") || fm.fileExists(atPath: fullPath + "/WrappedBundle")
+                    let dirItems = (try? fm.contentsOfDirectory(atPath: fullPath)) ?? []
+
+                    // Empty .app folder left behind by uninstaller or failed drag-to-trash
+                    if dirItems.isEmpty || (!fm.fileExists(atPath: contentsDir) && !hasWrapper) {
+                        handleGhostStub(path: fullPath, reason: "empty .app stub")
+                        continue
+                    }
+                    if fm.fileExists(atPath: contentsDir) && !fm.fileExists(atPath: plistPath) {
+                        handleGhostStub(path: fullPath, reason: "incomplete app stub (missing Info.plist)")
+                        continue
+                    }
+                    if let info = readRawPlistDict(atPath: plistPath) {
+                        let pkgType = (info["CFBundlePackageType"] as? String) ?? "APPL"
+                        let execName = (info["CFBundleExecutable"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if pkgType == "APPL" {
+                            if execName.isEmpty {
+                                handleGhostStub(path: fullPath, reason: "missing CFBundleExecutable")
+                                continue
+                            }
+                            let execPath = fullPath + "/Contents/MacOS/" + execName
+                            if !fm.fileExists(atPath: execPath) {
+                                handleGhostStub(path: fullPath, reason: "missing-binary app stub")
+                                continue
+                            }
+                            if !fm.isExecutableFile(atPath: execPath) {
+                                handleGhostStub(path: fullPath, reason: "non-executable stub binary")
+                                continue
+                            }
+                            let resolvedExec = URL(fileURLWithPath: execPath).resolvingSymlinksInPath().path
+                            if let execAttrs = try? fm.attributesOfItem(atPath: resolvedExec),
+                               let execSize = execAttrs[.size] as? NSNumber,
+                               execSize.int64Value < 100 {
+                                handleGhostStub(path: fullPath, reason: "empty executable stub")
+                                continue
+                            }
+                            let archs = detectBinaryArchs(executablePath: execPath)
+                            if !archs.isEmpty {
+                                archsByPath[fullPath] = archs
+                                #if arch(x86_64)
+                                if !archs.contains("x86_64") {
+                                    seenResolved.insert(resolved)
+                                    lockedBroken[fullPath] = "Apple Silicon (ARM64) build — incompatible with Intel Mac"
+                                    validPaths.append(fullPath)
+                                    continue
+                                }
+                                #endif
+                            }
+                            if hasMissingAppResources(appPath: fullPath, info: info) {
+                                seenResolved.insert(resolved)
+                                lockedBroken[fullPath] = "partial uninstall leftover (missing app resources/icons)"
+                                validPaths.append(fullPath)
+                                continue
+                            }
+                        }
+                    } else if fm.fileExists(atPath: plistPath) {
+                        handleGhostStub(path: fullPath, reason: "corrupt Info.plist stub")
+                        continue
+                    }
+                    seenResolved.insert(resolved)
+                    validPaths.append(fullPath)
+                } else if depth < 2 && !skipSubdirs.contains(entry) {
+                    var isSubDir: ObjCBool = false
+                    if fm.fileExists(atPath: fullPath, isDirectory: &isSubDir), isSubDir.boolValue {
+                        inspectDir(fullPath, depth: depth + 1)
+                    }
+                }
+            }
+        }
+
+        for root in roots {
+            inspectDir(root, depth: 0)
+        }
+        for lockedPath in lockedBroken.keys where !validPaths.contains(lockedPath) {
+            validPaths.append(lockedPath)
+        }
+        return (validPaths, lockedBroken, archsByPath, cleanedNotes)
+    }
+
+    private func cleanupOrphanedCask(token: String) -> Bool {
+        let res = runShell("brew uninstall --cask --force " + shellEscape(token))
+        let fm = FileManager.default
+        for prefix in ["/opt/homebrew/Caskroom", "/usr/local/Caskroom"] {
+            let caskDir = prefix + "/" + token
+            if fm.fileExists(atPath: caskDir) {
+                try? fm.trashItem(at: URL(fileURLWithPath: caskDir), resultingItemURL: nil)
+            }
+        }
+        return res.status == 0
+    }
+
+    func revealInFinder(_ item: DepItem) {
+        guard let appPath = item.appPath else { return }
+        let url = URL(fileURLWithPath: appPath)
+        if FileManager.default.fileExists(atPath: appPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            NSWorkspace.shared.open(url.deletingLastPathComponent())
+        }
+    }
+
+    func trashApp(_ item: DepItem) {
+        let fm = FileManager.default
+        var removedFromDisk = false
+        if let appPath = item.appPath, fm.fileExists(atPath: appPath) {
+            do {
+                try fm.trashItem(at: URL(fileURLWithPath: appPath), resultingItemURL: nil)
+                unregisterFromLaunchServices(appPath)
+                logOutput += "\n[Trash] Moved \(item.name) (\(appPath)) to Trash.\n"
+                removedFromDisk = true
+                statusMessage = "Moved \(item.name) to Trash."
+            } catch {
+                let res = replaceAppWithOsascriptTrash(name: item.name, targetAppPath: appPath)
+                statusMessage = res.message
+                if res.ok {
+                    unregisterFromLaunchServices(appPath)
+                    removedFromDisk = true
+                }
+            }
+            if removedFromDisk && includeHomebrew, let appBase = Optional(URL(fileURLWithPath: appPath).lastPathComponent.lowercased()) {
+                let brewCheck = runShell("command -v brew >/dev/null 2>&1 && brew info --json=v2 --installed || true")
+                if let data = brewCheck.stdout.data(using: .utf8),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let casks = json["casks"] as? [[String: Any]] {
+                    for c in casks {
+                        guard let token = c["token"] as? String,
+                              let artifacts = c["artifacts"] as? [[String: Any]] else { continue }
+                        let targets = artifacts.flatMap { extractCaskArtifactTargets($0) }
+                            .map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() }
+                        if targets.contains(appBase) {
+                            _ = cleanupOrphanedCask(token: token)
+                        }
+                    }
+                }
+            }
+            if removedFromDisk {
+                items.removeAll { $0.id == item.id }
+            }
+        } else if item.manager == "Homebrew Cask" {
+            _ = cleanupOrphanedCask(token: item.name)
+            items.removeAll { $0.id == item.id }
+            statusMessage = "Removed orphaned Homebrew Cask \(item.name)."
+        } else {
+            items.removeAll { $0.id == item.id }
+            statusMessage = "Removed missing entry \(item.name) from list."
+        }
+    }
+
+    private func replaceAppWithOsascriptTrash(name: String, targetAppPath: String) -> (ok: Bool, message: String) {
+        let shellCmd = "rm -rf " + shellEscape(targetAppPath)
+        let escapedForAppleScript = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let appleScript = "do shell script \"" + escapedForAppleScript + "\" with administrator privileges"
+        let osaProc = Process()
+        osaProc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        osaProc.arguments = ["-e", appleScript]
+        do {
+            try osaProc.run()
+            osaProc.waitUntilExit()
+            return osaProc.terminationStatus == 0
+                ? (true, "Deleted \(name) with admin permission.")
+                : (false, "Admin authorization cancelled for removing \(name).")
+        } catch {
+            return (false, "Failed to delete \(name): \(error.localizedDescription)")
+        }
+    }
+
+    func scanDependencies(forceRefresh: Bool = true) {
+        guard !isScanning && !isUpdating else { return }
+        isScanning = true
+        if forceRefresh {
+            clearAllCaches()
+            statusMessage = "Cache cleared — scanning non-Apple apps & fresh update feeds..."
+        } else {
+            statusMessage = "Scanning non-Apple apps & vendor update feeds..."
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var found: [DepItem] = []
+            var cleanupLogs: [String] = []
+            let catalogSet = self.fetchVendorCatalog(forceRefresh: forceRefresh)
+
+            // 1. Discover valid non-Apple .app bundles directly from disk (trashing broken stubs/symlinks & updating LaunchServices)
+            let fm = FileManager.default
+            let discovery = self.discoverAppBundles()
+            cleanupLogs.append(contentsOf: discovery.cleanedNotes)
+            let validAppPaths = discovery.validPaths
+            let lockedBrokenMap = discovery.lockedBroken
+            let archsByPath = discovery.archsByPath
+            let validAppBaseNames = Set(validAppPaths.filter { lockedBrokenMap[$0] == nil }.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() })
+
+            // 2. Pre-inspect Homebrew receipts so we can both cross-check installed app versions and purge orphaned casks immediately
+            var brewFormulae: [[String: Any]] = []
+            var brewCasks: [[String: Any]] = []
+            var brewInstalledByAppBase: [String: String] = [:]
+
+            if self.includeHomebrew {
+                let brewRes = self.runShell("command -v brew >/dev/null 2>&1 && brew info --json=v2 --installed || true")
+                if let data = brewRes.stdout.data(using: .utf8),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    brewFormulae = (json["formulae"] as? [[String: Any]]) ?? []
+                    brewCasks = (json["casks"] as? [[String: Any]]) ?? []
+                    for c in brewCasks {
+                        guard let installedRaw = c["installed"] as? String,
+                              !DepItemCompare.isPlaceholder(installedRaw),
+                              let artifacts = c["artifacts"] as? [[String: Any]] else { continue }
+                        let cleanInstalled = DepItemCompare.splitVersion(installedRaw).core
+                        guard !cleanInstalled.isEmpty else { continue }
+                        for art in artifacts {
+                            for appFile in self.extractCaskArtifactTargets(art) {
+                                let base = URL(fileURLWithPath: appFile).lastPathComponent.lowercased()
+                                if base.hasSuffix(".app") {
+                                    brewInstalledByAppBase[base] = cleanInstalled
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            var masOutdatedMap: [String: (id: String, latest: String)] = [:]
+
+            if self.includeMas {
+                let masRes = self.runShell("command -v mas >/dev/null 2>&1 && mas outdated || true")
+                for rawLine in masRes.stdout.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespaces)
+                    if line.isEmpty { continue }
+                    let parts = line.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+                    if parts.count == 2, let openParen = parts[1].lastIndex(of: "(") {
+                        let appId = String(parts[0])
+                        let name = String(parts[1][..<openParen]).trimmingCharacters(in: .whitespaces).lowercased()
+                        let verSlice = String(parts[1][parts[1].index(after: openParen)...]).replacingOccurrences(of: ")", with: "")
+                        let lat = verSlice.components(separatedBy: "->").last?.trimmingCharacters(in: .whitespaces) ?? "latest"
+                        masOutdatedMap[name] = (appId, lat)
+                    }
+                }
+            }
+
+            let group = DispatchGroup()
+            let lock = NSLock()
+
+            for appPath in validAppPaths {
+                guard fm.fileExists(atPath: appPath) else { continue }
+                let entry = URL(fileURLWithPath: appPath).lastPathComponent
+                let brokenIssue = lockedBrokenMap[appPath]
+                let appArchs = archsByPath[appPath] ?? []
+                let archTag = self.archDisplayLabel(for: appArchs)
+                let plistPath = appPath + "/Contents/Info.plist"
+                let info = self.readRawPlistDict(atPath: plistPath)
+                if info == nil && brokenIssue == nil {
+                    continue
+                }
+                let bundleId = (info?["CFBundleIdentifier"] as? String) ?? entry.lowercased()
+                if bundleId.isEmpty || bundleId.hasPrefix("com.apple.") || bundleId == "com.sequoia.depguard" {
+                    continue
+                }
+                let appName = info.flatMap { dict in
+                    [self.plistString(dict, "CFBundleDisplayName"), self.plistString(dict, "CFBundleName")].first(where: { !$0.isEmpty })
+                } ?? String(entry.dropLast(4))
+
+                if let brokenIssue = brokenIssue {
+                    found.append(DepItem(
+                        id: "ghost:\(bundleId):\(appPath)",
+                        name: appName,
+                        manager: "Broken / Ghost Leftover",
+                        installedVersion: "Stub",
+                        installedBuild: nil,
+                        latestVersion: "Stub",
+                        latestBuild: nil,
+                        isOutdated: false,
+                        isPinned: false,
+                        appPath: appPath,
+                        feedUrl: nil,
+                        downloadUrl: nil,
+                        homepageUrl: nil,
+                        expectedSha256: nil,
+                        masId: nil,
+                        brokenReason: brokenIssue,
+                        archLabel: archTag
+                    ))
+                    continue
+                }
+                guard let info = info else { continue }
+
+                let brewHint = brewInstalledByAppBase[entry.lowercased()]
+                let verInfo = self.extractInstalledVersionInfo(appPath: appPath, info: info, brewInstalledHint: brewHint)
+                let installedVer = verInfo.version
+                let installedBuild = verInfo.build
+                let plistFeed = self.plistString(info, "SUFeedURL")
+                let feedUrl = plistFeed.isEmpty ? nil : plistFeed
+                let plistHome = self.extractHomepageFromPlist(info)
+                let isMas = fm.fileExists(atPath: appPath + "/Contents/_MASReceipt/receipt")
+
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    var latestVer = installedVer
+                    var latestBuild = installedBuild
+                    var dlUrl: String? = nil
+                    var homeUrl: String? = nil
+                    var sha256Hex: String? = nil
+                    var outdated = false
+                    var managerLabel = "Standalone App"
+                    var masId: String? = nil
+
+                    let nameLower = appName.lowercased()
+                    let wantsPre = nameLower.contains("beta")
+                        || nameLower.contains("nightly")
+                        || nameLower.contains("canary")
+                        || nameLower.contains("insiders")
+                        || nameLower.contains("alpha")
+                        || DepItemCompare.isPrereleaseVersion(installedVer)
+                    let lookupDict = wantsPre ? catalogSet.prerelease : catalogSet.stable
+                    let fallbackDict = wantsPre ? catalogSet.stable : nil
+
+                    let findInDict = { (d: [String: VendorCatalogEntry]) -> VendorCatalogEntry? in
+                        d["app:" + entry.lowercased()]
+                            ?? d["name:" + nameLower]
+                            ?? d["token:" + nameLower.replacingOccurrences(of: " ", with: "-")]
+                            ?? d["norm:" + self.normalizeAppKey(entry)]
+                            ?? d["norm:" + self.normalizeAppKey(appName)]
+                    }
+                    let catalogMatch = findInDict(lookupDict) ?? fallbackDict.flatMap { findInDict($0) }
+                    homeUrl = catalogMatch?.homepage ?? plistHome
+                    if homeUrl == nil, let feed = feedUrl, let u = URL(string: feed), let host = u.host {
+                        homeUrl = "https://" + host
+                    }
+
+                    let installedHasArm64 = appArchs.contains("arm64")
+
+                    if let feed = feedUrl, feed.hasPrefix("https://") {
+                        managerLabel = "Sparkle Appcast"
+                        if let sparkle = self.checkSparkleFeed(feed, allowPrerelease: wantsPre, requireArm64IfAvailable: installedHasArm64) {
+                            latestVer = sparkle.version
+                            latestBuild = sparkle.build
+                            dlUrl = sparkle.downloadUrl
+                            outdated = DepItemCompare.isNewer(
+                                latest: sparkle.version,
+                                latestBuild: sparkle.build,
+                                thanInstalled: installedVer,
+                                installedBuild: installedBuild,
+                                sourceIsCask: false,
+                                allowPrerelease: wantsPre
+                            )
+                        }
+                    } else if isMas {
+                        managerLabel = "Mac App Store"
+                        if let masInfo = masOutdatedMap[nameLower] {
+                            latestVer = masInfo.latest
+                            masId = masInfo.id
+                            outdated = true
+                        }
+                    } else if let cat = catalogMatch {
+                        managerLabel = "Vendor Website"
+                        #if arch(arm64)
+                        let caskArchAllowed = !installedHasArm64 || cat.supportsArm
+                        #else
+                        let caskArchAllowed = cat.supportsIntel
+                        #endif
+                        if caskArchAllowed && !DepItemCompare.isPlaceholder(cat.version) {
+                            latestVer = cat.version
+                            latestBuild = cat.build
+                            dlUrl = cat.downloadUrl
+                            sha256Hex = cat.sha256
+                            var matchesBundleMeta = false
+                            if let bs = cat.bundleShortVersion, !DepItemCompare.isPlaceholder(bs),
+                               DepItemCompare.compare(bs, installedVer) == 0 {
+                                matchesBundleMeta = true
+                            }
+                            if let bv = cat.bundleVersion, let ib = installedBuild,
+                               DepItemCompare.compatibleBuilds(bv, ib, core: DepItemCompare.splitVersion(installedVer).core),
+                               DepItemCompare.compare(bv, ib) == 0 {
+                                matchesBundleMeta = true
+                            }
+                            if matchesBundleMeta {
+                                outdated = false
+                            } else {
+                                outdated = DepItemCompare.isNewer(
+                                    latest: cat.version,
+                                    latestBuild: cat.build,
+                                    thanInstalled: installedVer,
+                                    installedBuild: installedBuild,
+                                    sourceIsCask: true,
+                                    allowPrerelease: wantsPre
+                                )
+                            }
+                        } else if caskArchAllowed, let dl = cat.downloadUrl {
+                            dlUrl = dl
+                        }
+                    } else {
+                        managerLabel = "Built-in / Vendor Updater"
+                    }
+
+                    if homeUrl == nil {
+                        if let dl = dlUrl {
+                            homeUrl = dl
+                        } else {
+                            let encoded = appName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? appName
+                            homeUrl = "https://www.google.com/search?q=" + encoded + "+macOS+official+website"
+                        }
+                    }
+
+                    let pinnedSet = self.loadPinnedSet()
+                    let item = DepItem(
+                        id: "app:\(bundleId):\(appPath)",
+                        name: appName,
+                        manager: managerLabel,
+                        installedVersion: installedVer,
+                        installedBuild: installedBuild,
+                        latestVersion: latestVer,
+                        latestBuild: latestBuild,
+                        isOutdated: outdated,
+                        isPinned: pinnedSet.contains(nameLower),
+                        appPath: appPath,
+                        feedUrl: feedUrl,
+                        downloadUrl: dlUrl,
+                        homepageUrl: homeUrl,
+                        expectedSha256: sha256Hex,
+                        masId: masId,
+                        brokenReason: nil,
+                        archLabel: archTag
+                    )
+                    lock.lock()
+                    found.append(item)
+                    lock.unlock()
+                    group.leave()
+                }
+            }
+            group.wait()
+
+            // 3. Process Homebrew formulae & clean orphaned Casks whose .app/.suite was deleted from disk
+            for f in brewFormulae {
+                guard let name = f["name"] as? String else { continue }
+                let installedList = f["installed"] as? [[String: Any]]
+                let installed = (installedList?.first?["version"] as? String) ?? "installed"
+                let latest = (f["versions"] as? [String: Any])?["stable"] as? String ?? installed
+                let outdated = f["outdated"] as? Bool ?? false
+                let pinned = f["pinned"] as? Bool ?? false
+                found.append(DepItem(
+                    id: "brew-formula:\(name)",
+                    name: name,
+                    manager: "Homebrew Formula",
+                    installedVersion: installed,
+                    installedBuild: nil,
+                    latestVersion: latest,
+                    latestBuild: nil,
+                    isOutdated: outdated,
+                    isPinned: pinned,
+                    appPath: nil,
+                    feedUrl: nil,
+                    downloadUrl: nil,
+                    homepageUrl: f["homepage"] as? String,
+                    expectedSha256: nil,
+                    masId: nil,
+                    brokenReason: nil,
+                    archLabel: nil
+                ))
+            }
+
+            for c in brewCasks {
+                guard let token = c["token"] as? String else { continue }
+                var caskAppBases: [String] = []
+                if let artifacts = c["artifacts"] as? [[String: Any]] {
+                    for art in artifacts {
+                        for appFile in self.extractCaskArtifactTargets(art) {
+                            let base = URL(fileURLWithPath: appFile).lastPathComponent.lowercased()
+                            if base.hasSuffix(".app") {
+                                caskAppBases.append(base)
+                            }
+                        }
+                    }
+                }
+                if !caskAppBases.isEmpty {
+                    let anyPresentOnDisk = caskAppBases.contains { validAppBaseNames.contains($0) }
+                    if !anyPresentOnDisk {
+                        _ = self.cleanupOrphanedCask(token: token)
+                        cleanupLogs.append("Removed orphaned Homebrew Cask '\(token)' from hard drive (deleted app: \(caskAppBases.joined(separator: ", ")))")
+                        continue
+                    }
+                    // Skip duplicate Homebrew Cask row since live .app bundle was already scanned directly from disk
+                    continue
+                }
+
+                let installed = c["installed"] as? String ?? "installed"
+                let latest = (c["version"] as? String)?.components(separatedBy: ",").first ?? installed
+                let outdated = c["outdated"] as? Bool ?? false
+                found.append(DepItem(
+                    id: "brew-cask:\(token)",
+                    name: token,
+                    manager: "Homebrew Cask",
+                    installedVersion: installed,
+                    installedBuild: nil,
+                    latestVersion: latest,
+                    latestBuild: nil,
+                    isOutdated: outdated,
+                    isPinned: false,
+                    appPath: nil,
+                    feedUrl: nil,
+                    downloadUrl: nil,
+                    homepageUrl: c["homepage"] as? String,
+                    expectedSha256: nil,
+                    masId: nil,
+                    brokenReason: nil,
+                    archLabel: nil
+                ))
+            }
+
+            found.sort {
+                let b0 = $0.brokenReason != nil
+                let b1 = $1.brokenReason != nil
+                if b0 != b1 { return b0 && !b1 }
+                if $0.isOutdated != $1.isOutdated { return $0.isOutdated && !$1.isOutdated }
+                return $0.name.lowercased() < $1.name.lowercased()
+            }
+
+            let outdatedTotal = found.filter { $0.isOutdated && !$0.isPinned }.count
+
+            DispatchQueue.main.async {
+                self.items = found
+                self.isScanning = false
+                if !cleanupLogs.isEmpty {
+                    self.logOutput += "\n[Cleanup]\n" + cleanupLogs.map { "• " + $0 }.joined(separator: "\n") + "\n"
+                }
+                if found.isEmpty {
+                    self.statusMessage = "No non-Apple apps found in /Applications."
+                } else if !cleanupLogs.isEmpty {
+                    self.statusMessage = "\(found.count) apps scanned · Cleaned \(cleanupLogs.count) ghost/missing app(s)."
+                } else if outdatedTotal == 0 {
+                    self.statusMessage = "\(found.count) non-Apple apps scanned (cache refreshed) — all verified feeds up to date."
+                } else {
+                    self.statusMessage = "\(outdatedTotal) of \(found.count) non-Apple apps have updates ready."
+                }
+                if self.pendingAutoRescan {
+                    self.pendingAutoRescan = false
+                    self.scheduleAutoRescan()
+                }
+            }
+        }
+    }
+
+    func openWebsite(_ item: DepItem) {
+        if let target = item.homepageUrl ?? item.downloadUrl, let url = URL(string: target) {
+            NSWorkspace.shared.open(url)
+            statusMessage = "Opened official website for \(item.name)."
+        }
+    }
+
+    func openApp(_ item: DepItem) {
+        guard let appPath = item.appPath else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: appPath))
+        statusMessage = "Opened \(item.name)."
+    }
+
+    func openDownload(_ item: DepItem) {
+        if let target = item.downloadUrl ?? item.homepageUrl, let url = URL(string: target) {
+            NSWorkspace.shared.open(url)
+            statusMessage = "Opened direct download link for \(item.name) in your browser."
+        }
+    }
+
+    func isVersionUnknown(_ raw: String) -> Bool {
+        DepItemCompare.isPlaceholder(raw)
+    }
+
+    func hasUnknownVersion(_ item: DepItem) -> Bool {
+        isVersionUnknown(item.installedVersion) || isVersionUnknown(item.latestVersion)
+    }
+
+    func canAutoUpdate(_ item: DepItem) -> Bool {
+        if item.isPinned || item.brokenReason != nil { return false }
+        if hasUnknownVersion(item) { return false }
+        let hasUpdater = item.downloadUrl != nil
+            || item.manager == "Mac App Store"
+            || item.manager == "Homebrew Formula"
+            || item.manager == "Homebrew Cask"
+        guard hasUpdater else { return false }
+        return item.isOutdated
+    }
+
+    private func refreshUpdatedItem(id: String, targetAppPath: String?) {
+        var newVer: String? = nil
+        var newBuild: String? = nil
+        if let appPath = targetAppPath {
+            refreshLaunchServicesAndTouch(appPath)
+            let plistPath = appPath + "/Contents/Info.plist"
+            if let info = readRawPlistDict(atPath: plistPath) {
+                let infoTuple = extractInstalledVersionInfo(appPath: appPath, info: info)
+                newVer = infoTuple.version
+                newBuild = infoTuple.build
+            }
+        }
+        items = items.map { entry in
+            guard entry.id == id else { return entry }
+            let installed = newVer ?? entry.latestVersion
+            let installedBld = newBuild ?? entry.latestBuild
+            let stillOutdated = DepItemCompare.isNewer(
+                latest: entry.latestVersion,
+                latestBuild: entry.latestBuild,
+                thanInstalled: installed,
+                installedBuild: installedBld,
+                sourceIsCask: entry.manager == "Vendor Website"
+            )
+            return DepItem(
+                id: entry.id,
+                name: entry.name,
+                manager: entry.manager,
+                installedVersion: installed,
+                installedBuild: installedBld,
+                latestVersion: entry.latestVersion,
+                latestBuild: entry.latestBuild,
+                isOutdated: stillOutdated,
+                isPinned: entry.isPinned,
+                appPath: entry.appPath,
+                feedUrl: entry.feedUrl,
+                downloadUrl: entry.downloadUrl,
+                homepageUrl: entry.homepageUrl,
+                expectedSha256: entry.expectedSha256,
+                masId: entry.masId,
+                brokenReason: entry.brokenReason,
+                archLabel: entry.archLabel
+            )
+        }
+    }
+
+    private struct StagedAppUpdate {
+        let item: DepItem
+        let tmpDir: String
+        let newAppPath: String
+        let targetAppPath: String
+    }
+
+    func updateSingle(_ item: DepItem) {
+        guard !isUpdating else { return }
+        guard canAutoUpdate(item) else {
+            statusMessage = hasUnknownVersion(item)
+                ? "Cannot auto-update \(item.name): installed version is Unknown."
+                : "No automated update package for \(item.name) — use Official Website or Open."
+            return
+        }
+
+        isUpdating = true
+        updatingId = item.id
+        failedIds.remove(item.id)
+        statusMessage = "Updating only \(item.name)..."
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+
+            if let dl = item.downloadUrl, let targetPath = item.appPath {
+                let stagedRes = self.stageSparkleUpdate(item: item, downloadUrl: dl, targetAppPath: targetPath)
+                let finalRes: (ok: Bool, message: String)
+                if let staged = stagedRes.staged {
+                    defer { try? FileManager.default.removeItem(atPath: staged.tmpDir) }
+                    let direct = self.tryDirectUserReplace(newAppPath: staged.newAppPath, targetAppPath: staged.targetAppPath)
+                    if direct.ok {
+                        finalRes = (true, "Updated \(item.name) cleanly (0 prompts).")
+                    } else {
+                        let batchRes = self.replaceAppsBatchWithOsascript([staged])
+                        finalRes = batchRes.succeededIds.contains(item.id)
+                            ? (true, "Updated \(item.name) (ownership repaired for 0-prompt future updates).")
+                            : (false, batchRes.message)
+                    }
+                } else {
+                    finalRes = (false, stagedRes.error ?? "Failed preparing update for \(item.name).")
+                }
+                DispatchQueue.main.async {
+                    self.logOutput += "\n[\(item.manager)] \(item.name): \(finalRes.message)\n"
+                    if finalRes.ok {
+                        self.refreshUpdatedItem(id: item.id, targetAppPath: targetPath)
+                    } else {
+                        self.failedIds.insert(item.id)
+                    }
+                    self.isUpdating = false
+                    self.updatingId = nil
+                    self.statusMessage = finalRes.message
+                }
+                return
+            }
+
+            let cmd: String
+            switch item.manager {
+            case "Mac App Store":
+                cmd = item.masId.map { "mas upgrade \($0)" } ?? "open macappstore://showUpdatesPage"
+            case "Homebrew Formula":
+                cmd = "brew upgrade " + self.shellEscape(item.name)
+            case "Homebrew Cask":
+                cmd = "brew upgrade --cask " + self.shellEscape(item.name)
+            default:
+                cmd = "echo No CLI updater available"
+            }
+
+            let res = self.runShell(cmd)
+            let combined = [res.stdout, res.stderr].filter { !$0.isEmpty }.joined(separator: "\n")
+            DispatchQueue.main.async {
+                self.logOutput += "\n$ \(cmd)\n\(combined)\n"
+                if res.status == 0 {
+                    self.refreshUpdatedItem(id: item.id, targetAppPath: item.appPath)
+                    self.statusMessage = "Updated \(item.name)."
+                } else {
+                    self.failedIds.insert(item.id)
+                    self.statusMessage = "Update notice for \(item.name) — try Official Website or Open."
+                }
+                self.isUpdating = false
+                self.updatingId = nil
+            }
+        }
+    }
+
+    private func tryDirectUserReplace(newAppPath: String, targetAppPath: String) -> (ok: Bool, error: String?) {
+        let fm = FileManager.default
+        let parentDir = URL(fileURLWithPath: targetAppPath).deletingLastPathComponent().path
+        guard fm.isWritableFile(atPath: targetAppPath) && fm.isWritableFile(atPath: parentDir) else {
+            return (false, "Requires admin permission")
+        }
+        let bundleName = URL(fileURLWithPath: targetAppPath).lastPathComponent
+        let backupDir = homePath(".config/sequoiaguard/backups")
+        try? fm.createDirectory(atPath: backupDir, withIntermediateDirectories: true)
+        let backupPath = backupDir + "/" + bundleName + "." + String(Int(Date().timeIntervalSince1970))
+        do {
+            try fm.moveItem(atPath: targetAppPath, toPath: backupPath)
+            let cpRes = runShell("ditto " + shellEscape(newAppPath) + " " + shellEscape(targetAppPath))
+            if cpRes.status == 0 {
+                refreshLaunchServicesAndTouch(targetAppPath)
+                return (true, nil)
+            }
+            try? fm.moveItem(atPath: backupPath, toPath: targetAppPath)
+            return (false, cpRes.stderr.isEmpty ? "ditto failed" : cpRes.stderr)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    private func replaceAppsBatchWithOsascript(_ batch: [StagedAppUpdate]) -> (succeededIds: Set<String>, message: String) {
+        guard !batch.isEmpty else { return ([], "No apps queued.") }
+        let fm = FileManager.default
+        let backupDir = homePath(".config/sequoiaguard/backups")
+        try? fm.createDirectory(atPath: backupDir, withIntermediateDirectories: true)
+        let uid = getuid()
+        let gid = getgid()
+        let ts = String(Int(Date().timeIntervalSince1970))
+
+        var commands: [String] = ["mkdir -p " + shellEscape(backupDir)]
+        for (idx, entry) in batch.enumerated() {
+            let bundleName = URL(fileURLWithPath: entry.targetAppPath).lastPathComponent
+            let backupPath = backupDir + "/" + bundleName + "." + ts + "." + String(idx)
+            let step = "if [ -e " + shellEscape(entry.targetAppPath) + " ]; then mv " + shellEscape(entry.targetAppPath) + " " + shellEscape(backupPath) + "; fi && ditto " + shellEscape(entry.newAppPath) + " " + shellEscape(entry.targetAppPath) + " && chown -Rh \(uid):\(gid) " + shellEscape(entry.targetAppPath) + " && if [ -e " + shellEscape(backupPath) + " ]; then chown -Rh \(uid):\(gid) " + shellEscape(backupPath) + "; fi"
+            commands.append(step)
+        }
+        let shellCmd = commands.joined(separator: " ; ")
+        let escapedForAppleScript = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let appleScript = "do shell script \"" + escapedForAppleScript + "\" with administrator privileges"
+        let osaProc = Process()
+        osaProc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        osaProc.arguments = ["-e", appleScript]
+        do {
+            try osaProc.run()
+            osaProc.waitUntilExit()
+        } catch {
+            return ([], "Admin authorization failed: \(error.localizedDescription)")
+        }
+
+        guard osaProc.terminationStatus == 0 else {
+            return ([], "Admin authorization cancelled or failed.")
+        }
+        var succeeded: Set<String> = []
+        for entry in batch where fm.fileExists(atPath: entry.targetAppPath) {
+            refreshLaunchServicesAndTouch(entry.targetAppPath)
+            succeeded.insert(entry.item.id)
+        }
+        let names = batch.map { $0.item.name }.joined(separator: ", ")
+        return (succeeded, "Updated \(succeeded.count)/\(batch.count) protected app(s) with 1 admin prompt (\(names)).")
+    }
+
+    private func stageSparkleUpdate(item: DepItem, downloadUrl: String, targetAppPath: String) -> (staged: StagedAppUpdate?, error: String?) {
+        let name = item.name
+        let oldTeam = teamIdentifier(at: targetAppPath)
+        guard !oldTeam.isEmpty else {
+            return (nil, "Skipped \(name): could not read Apple Team ID signature.")
+        }
+        guard let url = URL(string: downloadUrl), url.scheme == "https" else {
+            return (nil, "Invalid download URL for \(name).")
+        }
+
+        let tmpDir = NSTemporaryDirectory() + "xg-upd-" + UUID().uuidString
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+        var keepTmpDir = false
+        defer {
+            if !keepTmpDir {
+                try? fm.removeItem(atPath: tmpDir)
+            }
+        }
+
+        let archivePath = tmpDir + "/update.bin"
+        let dlRes = runShell("curl -fsSL -A 'Xguard/1.0' " + shellEscape(downloadUrl) + " -o " + shellEscape(archivePath))
+        guard dlRes.status == 0 else {
+            return (nil, "Download failed for \(name).")
+        }
+
+        if let expected = item.expectedSha256?.lowercased(), expected.count == 64 {
+            let shaRes = runShell("shasum -a 256 " + shellEscape(archivePath) + " | awk '{print $1}'")
+            let actual = shaRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard actual == expected else {
+                return (nil, "Rejected \(name): SHA-256 checksum mismatch.")
+            }
+        }
+
+        let extractDir = tmpDir + "/extracted"
+        try? fm.createDirectory(atPath: extractDir, withIntermediateDirectories: true)
+        var mountedDmg = false
+        defer {
+            if mountedDmg {
+                _ = runShell("hdiutil detach " + shellEscape(extractDir) + " -quiet")
+            }
+        }
+
+        let fileType = runShell("file -b " + shellEscape(archivePath)).stdout.lowercased()
+        if fileType.contains("zip") || downloadUrl.lowercased().hasSuffix(".zip") {
+            let unz = runShell("ditto -xk " + shellEscape(archivePath) + " " + shellEscape(extractDir))
+            guard unz.status == 0 else { return (nil, "Failed extracting \(name) zip.") }
+        } else {
+            let dmgPath = tmpDir + "/update.dmg"
+            try? fm.moveItem(atPath: archivePath, toPath: dmgPath)
+            let mnt = runShell("hdiutil attach -nobrowse -quiet -mountpoint " + shellEscape(extractDir) + " " + shellEscape(dmgPath))
+            if mnt.status == 0 {
+                mountedDmg = true
+            } else {
+                let unz = runShell("ditto -xk " + shellEscape(dmgPath) + " " + shellEscape(extractDir))
+                guard unz.status == 0 else { return (nil, "Failed opening \(name) installer archive.") }
+            }
+        }
+
+        let bundleName = URL(fileURLWithPath: targetAppPath).lastPathComponent
+        let candidate = extractDir + "/" + bundleName
+        let sourceAppPath: String
+        if fm.fileExists(atPath: candidate) {
+            sourceAppPath = candidate
+        } else if let firstApp = (try? fm.contentsOfDirectory(atPath: extractDir))?.first(where: { $0.hasSuffix(".app") }) {
+            sourceAppPath = extractDir + "/" + firstApp
+        } else {
+            return (nil, "No .app bundle found inside \(name) archive.")
+        }
+
+        let stagedDir = tmpDir + "/staged"
+        try? fm.createDirectory(atPath: stagedDir, withIntermediateDirectories: true)
+        let stagedAppPath = stagedDir + "/" + bundleName
+        let copyStaged = runShell("ditto " + shellEscape(sourceAppPath) + " " + shellEscape(stagedAppPath))
+        guard copyStaged.status == 0 else {
+            return (nil, "Failed staging \(name) update bundle.")
+        }
+
+        let newInfoPath = stagedAppPath + "/Contents/Info.plist"
+        if let newPlistData = fm.contents(atPath: newInfoPath),
+           let newInfo = try? PropertyListSerialization.propertyList(from: newPlistData, format: nil) as? [String: Any] {
+            if let minSys = newInfo["LSMinimumSystemVersion"] as? String, !minSys.isEmpty,
+               DepItemCompare.compare(currentOSVersion, minSys) < 0 {
+                return (nil, "Skipped \(name): update requires macOS \(minSys) (you run \(currentOSVersion)).")
+            }
+            if let execName = newInfo["CFBundleExecutable"] as? String {
+                let execPath = stagedAppPath + "/Contents/MacOS/" + execName
+                let newArchs = detectBinaryArchs(executablePath: execPath)
+                #if arch(x86_64)
+                if !newArchs.isEmpty && !newArchs.contains("x86_64") {
+                    return (nil, "Skipped \(name): update is Apple Silicon (arm64) only and cannot run on Intel x86_64.")
+                }
+                #elseif arch(arm64)
+                let oldInfo = readRawPlistDict(atPath: targetAppPath + "/Contents/Info.plist")
+                let oldExecName = (oldInfo?["CFBundleExecutable"] as? String) ?? execName
+                let oldArchs = detectBinaryArchs(executablePath: targetAppPath + "/Contents/MacOS/" + oldExecName)
+                if !newArchs.isEmpty && oldArchs.contains("arm64") && !newArchs.contains("arm64") {
+                    return (nil, "Skipped \(name): update lacks native Apple Silicon (arm64) support.")
+                }
+                #endif
+            }
+        }
+
+        let verifyRes = runShell("codesign --verify --deep --strict " + shellEscape(stagedAppPath))
+        guard verifyRes.status == 0 else {
+            return (nil, "Rejected \(name): code signature verification failed.")
+        }
+        let newTeam = teamIdentifier(at: stagedAppPath)
+        guard newTeam == oldTeam else {
+            return (nil, "Rejected \(name): Apple Team ID mismatch (\(newTeam) != \(oldTeam)).")
+        }
+
+        keepTmpDir = true
+        return (StagedAppUpdate(item: item, tmpDir: tmpDir, newAppPath: stagedAppPath, targetAppPath: targetAppPath), nil)
+    }
+
+    func updateAll() {
+        guard !isUpdating else { return }
+        let targets = items.filter { canAutoUpdate($0) }
+        guard !targets.isEmpty else {
+            statusMessage = "No eligible updates ready."
+            return
+        }
+
+        isUpdating = true
+        statusMessage = "Staging \(targets.count) eligible app update(s)..."
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var okCount = 0
+            var needsAdmin: [StagedAppUpdate] = []
+            defer {
+                for entry in needsAdmin {
+                    try? FileManager.default.removeItem(atPath: entry.tmpDir)
+                }
+            }
+
+            // 1. Download, verify, and apply any user-writable app updates with 0 prompts
+            for item in targets {
+                if (item.manager == "Sparkle Appcast" || item.manager == "Vendor Website"),
+                   let dl = item.downloadUrl, let path = item.appPath {
+                    let stagedRes = self.stageSparkleUpdate(item: item, downloadUrl: dl, targetAppPath: path)
+                    guard let staged = stagedRes.staged else {
+                        let errMsg = stagedRes.error ?? "Failed staging \(item.name)."
+                        DispatchQueue.main.async {
+                            self.logOutput += "\n[\(item.manager)] \(errMsg)"
+                        }
+                        continue
+                    }
+                    let direct = self.tryDirectUserReplace(newAppPath: staged.newAppPath, targetAppPath: staged.targetAppPath)
+                    if direct.ok {
+                        try? FileManager.default.removeItem(atPath: staged.tmpDir)
+                        okCount += 1
+                        DispatchQueue.main.async {
+                            self.logOutput += "\n[\(item.manager)] Updated \(item.name) cleanly (0 prompts)."
+                        }
+                    } else {
+                        needsAdmin.append(staged)
+                    }
+                } else if item.manager == "Mac App Store", let masId = item.masId {
+                    let res = self.runShell("mas upgrade \(masId)")
+                    if res.status == 0 { okCount += 1 }
+                    DispatchQueue.main.async {
+                        self.logOutput += "\n[App Store] \(item.name): exit \(res.status)"
+                    }
+                } else if item.manager == "Homebrew Formula" || item.manager == "Homebrew Cask" {
+                    let cmd = item.manager == "Homebrew Cask"
+                        ? "brew upgrade --cask " + self.shellEscape(item.name)
+                        : "brew upgrade " + self.shellEscape(item.name)
+                    let res = self.runShell(cmd)
+                    if res.status == 0 { okCount += 1 }
+                    DispatchQueue.main.async {
+                        self.logOutput += "\n$ \(cmd)\n\(res.stdout)\n\(res.stderr)"
+                    }
+                }
+            }
+
+            // 2. Apply all remaining protected apps in ONE single osascript prompt & repair ownership for 0-prompt future updates
+            if !needsAdmin.isEmpty {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Installing \(needsAdmin.count) protected app(s) with 1 admin prompt..."
+                }
+                let batchRes = self.replaceAppsBatchWithOsascript(needsAdmin)
+                okCount += batchRes.succeededIds.count
+                DispatchQueue.main.async {
+                    self.logOutput += "\n[Batch Install] \(batchRes.message)"
+                }
+            }
+
+            DispatchQueue.main.async {
+                self.isUpdating = false
+                self.statusMessage = "Completed \(okCount)/\(targets.count) app updates."
+                self.scanDependencies()
+            }
+        }
+    }
+
+    private let selfRepoStorageKey = "SequoiaGuardSelfUpdateRepo"
+    private let defaultSelfUpdateRepo = "ranx-xerox/Xguard"
+    private let keychainService = "com.sequoia.depguard.github"
+    private let keychainAccount = "self-update-token"
+
+    func currentSelfUpdateRepo() -> String {
+        let saved = UserDefaults.standard.string(forKey: selfRepoStorageKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lower = saved.lowercased()
+        if saved.isEmpty || ((lower == "ranx-xerox/sequoiaguard" || lower == "ranx-xerox/sequoiaupdate") && defaultSelfUpdateRepo.lowercased() != lower) {
+            return defaultSelfUpdateRepo
+        }
+        return saved
+    }
+
+    func setSelfUpdateRepo(_ repo: String) {
+        let cleaned = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "https://github.com/", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        UserDefaults.standard.set(cleaned, forKey: selfRepoStorageKey)
+    }
+
+    func hasGitHubToken() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+    }
+
+    func loadGitHubToken() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else {
+            return nil
+        }
+        return token
+    }
+
+    @discardableResult
+    func saveGitHubToken(_ rawToken: String) -> Bool {
+        let token = rawToken
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+        if token.isEmpty { return true }
+        guard let data = token.data(using: .utf8) else { return false }
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecAttrLabel as String: "Xguard Private GitHub Token",
+            kSecValueData as String: data
+        ]
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    private func fetchJSONSync(
+        urlString: String,
+        method: String = "GET",
+        body: Data? = nil,
+        headers: [String: String] = [:],
+        timeout: TimeInterval = 12
+    ) -> (status: Int, data: Data?, error: String?) {
+        guard let url = URL(string: urlString), url.scheme == "https" else { return (0, nil, "Invalid URL") }
+        var status = 0
+        var outData: Data? = nil
+        var outError: String? = nil
+        let sem = DispatchSemaphore(value: 0)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = method
+        req.setValue("Xguard/1.0", forHTTPHeaderField: "User-Agent")
+        for (field, val) in headers {
+            req.setValue(val, forHTTPHeaderField: field)
+        }
+        if let body = body {
+            req.httpBody = body
+            if req.value(forHTTPHeaderField: "Content-Type") == nil {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+        }
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            outData = data
+            outError = err?.localizedDescription
+        }.resume()
+        let waited = sem.wait(timeout: .now() + timeout + 1)
+        if waited == .timedOut && status == 0 && outError == nil {
+            outError = "Request timed out"
+        }
+        return (status, outData, outError)
+    }
+
+    private func downloadReleaseArchive(urlString: String, to destinationPath: String, authToken: String?) -> (ok: Bool, error: String) {
+        guard let url = URL(string: urlString), url.scheme == "https" else {
+            return (false, "Invalid HTTPS release asset URL.")
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        var args = ["-fsSL", "-A", "Xguard/1.0"]
+        var stdinPipe: Pipe? = nil
+        if let token = authToken, !token.isEmpty {
+            args.append(contentsOf: ["-K", "-"])
+            stdinPipe = Pipe()
+            proc.standardInput = stdinPipe
+        }
+        args.append(contentsOf: ["-o", destinationPath, urlString])
+        proc.arguments = args
+
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+            if let pipe = stdinPipe, let token = authToken {
+                let safeTok = token
+                    .replacingOccurrences(of: "\"", with: "")
+                    .replacingOccurrences(of: "\n", with: "")
+                    .replacingOccurrences(of: "\r", with: "")
+                let cfg = "header = \"Authorization: Bearer \(safeTok)\"\nheader = \"Accept: application/octet-stream\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\n"
+                if let cfgData = cfg.data(using: .utf8) {
+                    pipe.fileHandleForWriting.write(cfgData)
+                }
+                try? pipe.fileHandleForWriting.close()
+            }
+            proc.waitUntilExit()
+            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if proc.terminationStatus == 0 {
+                return (true, "")
+            }
+            return (false, errText.isEmpty ? "curl exited with status \(proc.terminationStatus)" : errText)
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    private func installSelfUpdate(downloadUrl: String, newVersion: String, usePrivateAuth: Bool, isPkg: Bool) {
+        let currentAppPath = Bundle.main.bundlePath
+        let expectedBundleId = Bundle.main.bundleIdentifier ?? "com.sequoia.depguard"
+        let token = usePrivateAuth ? loadGitHubToken() : nil
+        statusMessage = "Downloading Xguard v\(newVersion)..."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let tmpDir = NSTemporaryDirectory() + "xg-self-" + UUID().uuidString
+            let fm = FileManager.default
+            try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(atPath: tmpDir) }
+
+            let archivePath = tmpDir + (isPkg ? "/update.pkg" : "/update.zip")
+            let dlRes = self.downloadReleaseArchive(urlString: downloadUrl, to: archivePath, authToken: token)
+            guard dlRes.ok else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Self-update download failed."
+                    self.logOutput += "\n[Self-Update] Download failed: \(dlRes.error)\n"
+                }
+                return
+            }
+
+            let extractDir = tmpDir + "/extracted"
+            try? fm.createDirectory(atPath: extractDir, withIntermediateDirectories: true)
+            if isPkg {
+                let exp = self.runShell("/usr/sbin/pkgutil --expand-full " + self.shellEscape(archivePath) + " " + self.shellEscape(extractDir))
+                guard exp.status == 0 else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Could not expand Xguard.pkg update package."
+                    }
+                    return
+                }
+                let enumApps = (try? fm.subpathsOfDirectory(atPath: extractDir)) ?? []
+                guard let relApp = enumApps.first(where: { $0.hasSuffix("/Payload/Applications/Xguard.app") || $0.hasSuffix("/Payload/Applications/SequoiaGuard.app") }) else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Could not locate Xguard.app inside package."
+                    }
+                    return
+                }
+                let stagedApp = extractDir + "/" + relApp
+                let downloadedBundleId = self.readRawPlistDict(atPath: stagedApp + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String ?? ""
+                guard downloadedBundleId == expectedBundleId else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Rejected self-update: unexpected bundle identifier."
+                    }
+                    return
+                }
+                let verify = self.runShell("codesign --verify --deep --strict " + self.shellEscape(stagedApp))
+                guard verify.status == 0 else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Rejected self-update: code signature verification failed."
+                    }
+                    return
+                }
+                if let execName = self.readRawPlistDict(atPath: stagedApp + "/Contents/Info.plist")?["CFBundleExecutable"] as? String {
+                    let archs = self.detectBinaryArchs(executablePath: stagedApp + "/Contents/MacOS/" + execName)
+                    #if arch(x86_64)
+                    let hostNeeded = "x86_64"
+                    #else
+                    let hostNeeded = "arm64"
+                    #endif
+                    if !archs.isEmpty && !archs.contains(hostNeeded) {
+                        DispatchQueue.main.async {
+                            self.statusMessage = "Rejected self-update: package lacks \(hostNeeded) binary."
+                        }
+                        return
+                    }
+                }
+                let cmd = "/usr/sbin/installer -pkg " + self.shellEscape(archivePath) + " -target /"
+                let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                let osa = self.runShell("/usr/bin/osascript -e " + self.shellEscape("do shell script \"\(escaped)\" with administrator privileges"))
+                DispatchQueue.main.async {
+                    if osa.status == 0 {
+                        self.statusMessage = "Updated Xguard to v\(newVersion)."
+                        self.logOutput += "\n[Self-Update] Installed Xguard-Universal.pkg v\(newVersion).\n"
+                        let targetLaunch = fm.fileExists(atPath: "/Applications/Xguard.app") ? "/Applications/Xguard.app" : currentAppPath
+                        let relaunch = Process()
+                        relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                        relaunch.arguments = ["-n", targetLaunch]
+                        try? relaunch.run()
+                        NSApp.terminate(nil)
+                    } else {
+                        self.statusMessage = "Installer cancelled or failed."
+                        self.logOutput += "\n[Self-Update] Installer exited with status \(osa.status): \(osa.stderr)\n"
+                    }
+                }
+                return
+            }
+
+            let unz = self.runShell("ditto -xk " + self.shellEscape(archivePath) + " " + self.shellEscape(extractDir))
+            guard unz.status == 0,
+                  let appName = (try? fm.contentsOfDirectory(atPath: extractDir))?.first(where: { $0.hasSuffix(".app") }) else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Could not extract Xguard.app from release archive."
+                }
+                return
+            }
+
+            let newAppPath = extractDir + "/" + appName
+            let downloadedBundleId = self.readRawPlistDict(atPath: newAppPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String ?? ""
+            guard downloadedBundleId == expectedBundleId else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Rejected self-update: unexpected bundle identifier."
+                }
+                return
+            }
+
+            let verify = self.runShell("codesign --verify --deep --strict " + self.shellEscape(newAppPath))
+            guard verify.status == 0 else {
+                DispatchQueue.main.async {
+                    self.statusMessage = "Rejected self-update: code signature verification failed."
+                }
+                return
+            }
+
+            let targetInstallPath = "/Applications/" + appName
+            let replaceResult: (ok: Bool, message: String)
+            if fm.isWritableFile(atPath: currentAppPath) && currentAppPath == targetInstallPath {
+                do {
+                    try fm.trashItem(at: URL(fileURLWithPath: currentAppPath), resultingItemURL: nil)
+                    let cp = self.runShell("ditto " + self.shellEscape(newAppPath) + " " + self.shellEscape(targetInstallPath))
+                    replaceResult = cp.status == 0
+                        ? (true, "Updated Xguard to v\(newVersion).")
+                        : (false, "Copy failed: \(cp.stderr)")
+                } catch {
+                    replaceResult = self.replaceAppWithOsascript(name: "Xguard", newAppPath: newAppPath, targetAppPath: targetInstallPath)
+                }
+            } else {
+                replaceResult = self.replaceAppWithOsascript(name: "Xguard", newAppPath: newAppPath, targetAppPath: targetInstallPath)
+            }
+
+            DispatchQueue.main.async {
+                self.statusMessage = replaceResult.message
+                self.logOutput += "\n[Self-Update] \(replaceResult.message)\n"
+                if replaceResult.ok {
+                    let relaunch = Process()
+                    relaunch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                    relaunch.arguments = ["-n", targetInstallPath]
+                    try? relaunch.run()
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+
+    func triggerPendingSelfUpdate() {
+        guard let ver = pendingReleaseVer, let dlUrl = pendingReleaseUrl else { return }
+        installSelfUpdate(downloadUrl: dlUrl, newVersion: ver, usePrivateAuth: pendingReleaseUseAuth, isPkg: pendingReleaseIsPkg)
+    }
+
+    func checkSelfUpdatesAndSecurity() {
+        guard !isCheckingSelfUpdate else { return }
+        isCheckingSelfUpdate = true
+        statusMessage = "Checking Xguard security, JSON sources & CVE feeds..."
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var report: [String] = []
+            var rows: [SelfUpdateAuditRow] = []
+            let currentAppVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+
+            // 1. Self bundle signature integrity
+            let selfVerify = self.runShell("codesign --verify --deep --strict " + self.shellEscape(Bundle.main.bundlePath))
+            let selfSignedOk = selfVerify.status == 0
+            let signMsg = selfSignedOk ? "Verified (native Swift Universal binary, no Node/Electron runtime)" : "WARNING — bundle signature check failed"
+            report.append("• App Integrity (codesign): " + signMsg)
+            rows.append(SelfUpdateAuditRow(label: "App Integrity (codesign)", detail: signMsg, isWarning: !selfSignedOk))
+
+            // 2. Force-refresh JSON vendor catalog
+            self.cachedVendorCatalogAt = nil
+            let refreshed = self.fetchVendorCatalog()
+            let catalogMsg = "Refreshed (\(refreshed.stable.count) stable entries)"
+            report.append("• Vendor JSON Catalog: " + catalogMsg)
+            rows.append(SelfUpdateAuditRow(label: "Vendor JSON Catalog", detail: catalogMsg, isWarning: refreshed.stable.isEmpty))
+
+            // 3. Check macOS Sequoia security baseline via Apple GDMF feed
+            var sequoiaNote = "macOS \(self.currentOSVersion) (could not reach Apple PMV feed)"
+            var sequoiaWarn = false
+            let gdmf = self.fetchJSONSync(urlString: "https://gdmf.apple.com/v2/pmv", timeout: 8)
+            if let data = gdmf.data,
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let sets = root["PublicAssetSets"] as? [String: Any],
+               let macList = sets["macOS"] as? [[String: Any]] {
+                let currentMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+                let matching = macList.compactMap { $0["ProductVersion"] as? String }.filter {
+                    $0.hasPrefix("\(currentMajor).")
+                }
+                if let latestMacOS = matching.max(by: { DepItemCompare.compare($0, $1) < 0 }) {
+                    if DepItemCompare.compare(latestMacOS, self.currentOSVersion) > 0 {
+                        sequoiaNote = "macOS \(self.currentOSVersion) -> Apple security update \(latestMacOS) available in System Settings"
+                        sequoiaWarn = true
+                    } else {
+                        sequoiaNote = "macOS \(self.currentOSVersion) (matches latest Apple \(latestMacOS))"
+                    }
+                }
+            }
+            report.append("• OS Security Baseline: " + sequoiaNote)
+            rows.append(SelfUpdateAuditRow(label: "OS Security Baseline", detail: sequoiaNote, isWarning: sequoiaWarn))
+
+            // 4. Local Node.js & npm CVE audit via nodejs.org + OSV.dev
+            let nodeRes = self.runShell("command -v node >/dev/null 2>&1 && node -v || true")
+            let nodeVerRaw = nodeRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !nodeVerRaw.isEmpty {
+                let cleanNode = nodeVerRaw.hasPrefix("v") ? String(nodeVerRaw.dropFirst()) : nodeVerRaw
+                let majorPrefix = cleanNode.split(separator: ".").first.map { "v\($0)." } ?? ""
+                let nodeIdx = self.fetchJSONSync(urlString: "https://nodejs.org/dist/index.json", timeout: 8)
+                var nodeStatus = "Node.js \(nodeVerRaw) installed"
+                var nodeWarn = false
+                if let data = nodeIdx.data,
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    let branch = arr.filter { ($0["version"] as? String ?? "").hasPrefix(majorPrefix) }
+                    if let latestInBranch = branch.first?["version"] as? String {
+                        let cleanLat = latestInBranch.hasPrefix("v") ? String(latestInBranch.dropFirst()) : latestInBranch
+                        let hasSecPatch = branch.contains {
+                            let v = ($0["version"] as? String ?? "").replacingOccurrences(of: "v", with: "")
+                            return ($0["security"] as? Bool == true) && DepItemCompare.compare(v, cleanNode) > 0
+                        }
+                        if hasSecPatch {
+                            nodeStatus = "Node.js \(nodeVerRaw) -> SECURITY CVE PATCH \(latestInBranch) available!"
+                            nodeWarn = true
+                        } else if DepItemCompare.compare(cleanLat, cleanNode) > 0 {
+                            nodeStatus = "Node.js \(nodeVerRaw) -> update \(latestInBranch) available"
+                        } else {
+                            nodeStatus = "Node.js \(nodeVerRaw) (up to date for branch)"
+                        }
+                    }
+                }
+                report.append("• Runtime CVE Check: " + nodeStatus)
+                rows.append(SelfUpdateAuditRow(label: "Runtime CVE Check", detail: nodeStatus, isWarning: nodeWarn))
+            } else {
+                let noNode = "No local Node.js detected (Xguard is pure Swift)"
+                report.append("• Runtime CVE Check: " + noNode)
+                rows.append(SelfUpdateAuditRow(label: "Runtime CVE Check", detail: noNode, isWarning: false))
+            }
+
+            let npmRes = self.runShell("command -v npm >/dev/null 2>&1 && npm ls -g --json --depth=0 || true")
+            if let npmData = npmRes.stdout.data(using: .utf8),
+               let npmJson = try? JSONSerialization.jsonObject(with: npmData) as? [String: Any],
+               let deps = npmJson["dependencies"] as? [String: [String: Any]], !deps.isEmpty {
+                var queries: [[String: Any]] = []
+                var pkgNames: [String] = []
+                for (name, info) in deps.prefix(40) {
+                    if let ver = info["version"] as? String {
+                        queries.append(["version": ver, "package": ["name": name, "ecosystem": "npm"]])
+                        pkgNames.append("\(name)@\(ver)")
+                    }
+                }
+                if !queries.isEmpty, let body = try? JSONSerialization.data(withJSONObject: ["queries": queries]) {
+                    let osv = self.fetchJSONSync(urlString: "https://api.osv.dev/v1/querybatch", method: "POST", body: body, timeout: 10)
+                    if let osvData = osv.data,
+                       let osvJson = try? JSONSerialization.jsonObject(with: osvData) as? [String: Any],
+                       let results = osvJson["results"] as? [[String: Any]] {
+                        var vulnHits: [String] = []
+                        for (idx, r) in results.enumerated() {
+                            if let vulns = r["vulns"] as? [[String: Any]], !vulns.isEmpty, idx < pkgNames.count {
+                                let firstId = (vulns.first?["id"] as? String) ?? "CVE"
+                                vulnHits.append("\(pkgNames[idx]) (\(firstId))")
+                            }
+                        }
+                        if vulnHits.isEmpty {
+                            let okMsg = "0 CVEs across \(pkgNames.count) packages"
+                            report.append("• npm Global OSV CVE Scan: " + okMsg)
+                            rows.append(SelfUpdateAuditRow(label: "npm Global OSV CVE Scan", detail: okMsg, isWarning: false))
+                        } else {
+                            let warnMsg = "\(vulnHits.count) AFFECTED — " + vulnHits.prefix(5).joined(separator: ", ")
+                            report.append("• npm Global OSV CVE Scan: " + warnMsg)
+                            rows.append(SelfUpdateAuditRow(label: "npm Global OSV CVE Scan", detail: warnMsg, isWarning: true))
+                        }
+                    }
+                }
+            }
+
+            // 5. Check Private GitHub Releases for Xguard.app binary update
+            let repo = self.currentSelfUpdateRepo()
+            let ghToken = self.loadGitHubToken()
+            var ghHeaders: [String: String] = [
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28"
+            ]
+            if let tok = ghToken {
+                ghHeaders["Authorization"] = "Bearer " + tok
+            }
+            let gh = self.fetchJSONSync(urlString: "https://api.github.com/repos/\(repo)/releases/latest", headers: ghHeaders, timeout: 15)
+            var foundReleaseVer: String? = nil
+            var foundReleaseDownloadUrl: String? = nil
+            var foundReleaseIsPkg = false
+            var usePrivateAssetAuth = false
+            var foundReleasePage: String = "https://github.com/\(repo)/actions"
+            var ghStatusNote = ""
+            var needsTokenSetup = false
+
+            if gh.status == 200, let data = gh.data,
+               let rel = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let tag = rel["tag_name"] as? String {
+                let cleanTag = DepItemCompare.splitVersion(tag).core
+                if let htmlUrl = rel["html_url"] as? String { foundReleasePage = htmlUrl }
+                if let assets = rel["assets"] as? [[String: Any]] {
+                    let pkgOrZipAsset =
+                        assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal.pkg" })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".pkg") })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal-app.zip" })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "sequoiaguard-universal-app.zip" })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".zip") })
+                    if let asset = pkgOrZipAsset {
+                        foundReleaseIsPkg = (asset["name"] as? String ?? "").lowercased().hasSuffix(".pkg")
+                        if ghToken != nil, let apiAssetUrl = asset["url"] as? String {
+                            foundReleaseDownloadUrl = apiAssetUrl
+                            usePrivateAssetAuth = true
+                        } else if let browserUrl = asset["browser_download_url"] as? String {
+                            foundReleaseDownloadUrl = browserUrl
+                        }
+                    }
+                }
+                if DepItemCompare.compare(cleanTag, currentAppVer) > 0 {
+                    foundReleaseVer = cleanTag
+                    ghStatusNote = "v\(cleanTag) ready for 1-click update (installed v\(currentAppVer))"
+                } else {
+                    ghStatusNote = "v\(currentAppVer) is up to date (latest v\(cleanTag))"
+                }
+            } else if gh.status == 0 {
+                ghStatusNote = "Network check failed (\(gh.error ?? "no response"))"
+            } else if gh.status == 401 || gh.status == 403 {
+                needsTokenSetup = true
+                ghStatusNote = "Private GitHub token rejected or expired (HTTP \(gh.status))"
+            } else if ghToken == nil {
+                needsTokenSetup = true
+                ghStatusNote = "Private repo — add a Read-only Keychain token to enable 1-click self-updates"
+            } else {
+                needsTokenSetup = true
+                let apiMsg = (gh.data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["message"] as? String) ?? "Not Found"
+                ghStatusNote = "HTTP \(gh.status) (\(apiMsg)) — ensure token has Contents: Read-only"
+            }
+            report.append("• Xguard Release (\(repo)): " + ghStatusNote)
+            rows.append(SelfUpdateAuditRow(label: "Xguard Release (\(repo))", detail: ghStatusNote, isWarning: needsTokenSetup || gh.status == 0))
+
+            let fullReport = report.joined(separator: "\n")
+            let df = DateFormatter()
+            df.timeStyle = .short
+            let timeStr = df.string(from: Date())
+
+            DispatchQueue.main.async {
+                self.isCheckingSelfUpdate = false
+                self.selfUpdateRows = rows
+                self.selfUpdateCheckedAt = timeStr
+                self.selfSignedOk = selfSignedOk
+                self.pendingReleaseVer = foundReleaseVer
+                self.pendingReleaseUrl = foundReleaseDownloadUrl
+                self.pendingReleaseIsPkg = foundReleaseIsPkg
+                self.pendingReleaseUseAuth = usePrivateAssetAuth
+                self.pendingReleasePage = foundReleasePage
+                self.pendingNeedsToken = needsTokenSetup
+                self.logOutput += "\n[Xguard Self-Update & CVE Audit]\n" + fullReport + "\n"
+                self.statusMessage = foundReleaseVer != nil
+                    ? "Xguard v\(foundReleaseVer!) update available!"
+                    : "Xguard security & JSON/CVE feeds refreshed."
+                self.scanDependencies()
+            }
+        }
+    }
+}
+
+enum SoftButtonTone {
+    case lightBlue
+    case lightGreen
+    case lightOrange
+    case neutralGrey
+}
+
+struct SoftActionButtonStyle: ButtonStyle {
+    let tone: SoftButtonTone
+    let isNightMode: Bool
+
+    private func palette() -> (bg: Color, border: Color, fg: Color) {
+        switch (tone, isNightMode) {
+        case (.lightBlue, false):
+            return (
+                Color(red: 0.85, green: 0.93, blue: 1.00),
+                Color(red: 0.64, green: 0.82, blue: 0.98),
+                Color(red: 0.08, green: 0.35, blue: 0.72)
+            )
+        case (.lightBlue, true):
+            return (
+                Color(red: 0.16, green: 0.31, blue: 0.52),
+                Color(red: 0.28, green: 0.49, blue: 0.78),
+                Color(red: 0.74, green: 0.89, blue: 1.00)
+            )
+        case (.lightGreen, false):
+            return (
+                Color(red: 0.86, green: 0.96, blue: 0.89),
+                Color(red: 0.60, green: 0.84, blue: 0.67),
+                Color(red: 0.09, green: 0.44, blue: 0.21)
+            )
+        case (.lightGreen, true):
+            return (
+                Color(red: 0.14, green: 0.35, blue: 0.22),
+                Color(red: 0.25, green: 0.56, blue: 0.36),
+                Color(red: 0.70, green: 0.95, blue: 0.77)
+            )
+        case (.lightOrange, false):
+            return (
+                Color(red: 1.00, green: 0.92, blue: 0.82),
+                Color(red: 0.95, green: 0.75, blue: 0.50),
+                Color(red: 0.68, green: 0.33, blue: 0.04)
+            )
+        case (.lightOrange, true):
+            return (
+                Color(red: 0.42, green: 0.25, blue: 0.11),
+                Color(red: 0.68, green: 0.43, blue: 0.20),
+                Color(red: 1.00, green: 0.80, blue: 0.56)
+            )
+        case (.neutralGrey, false):
+            return (
+                Color(red: 0.94, green: 0.95, blue: 0.96),
+                Color(red: 0.78, green: 0.80, blue: 0.84),
+                Color(red: 0.22, green: 0.24, blue: 0.28)
+            )
+        case (.neutralGrey, true):
+            return (
+                Color(red: 0.22, green: 0.24, blue: 0.28),
+                Color(red: 0.34, green: 0.36, blue: 0.42),
+                Color(red: 0.88, green: 0.90, blue: 0.94)
+            )
+        }
+    }
+
+    private struct SoftButtonBody<Label: View>: View {
+        let label: Label
+        let isPressed: Bool
+        let colors: (bg: Color, border: Color, fg: Color)
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            label
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .foregroundStyle(colors.fg)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(colors.bg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(colors.border, lineWidth: 1)
+                )
+                .opacity(isEnabled ? (isPressed ? 0.76 : 1.0) : 0.42)
+        }
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        SoftButtonBody(
+            label: configuration.label,
+            isPressed: configuration.isPressed,
+            colors: palette()
+        )
+    }
+}
+
+struct CubeFaceModifier: ViewModifier {
+    let angle: Double
+    let anchor: UnitPoint
+    let offsetX: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .compositingGroup()
+            .rotation3DEffect(
+                .degrees(angle),
+                axis: (x: 0, y: 1, z: 0),
+                anchor: anchor,
+                anchorZ: 0,
+                perspective: 0.42
+            )
+            .offset(x: offsetX)
+    }
+}
+
+extension AnyTransition {
+    static func cubeTurn(width: CGFloat, forward: Bool) -> AnyTransition {
+        let safeW = max(width, 320)
+        if forward {
+            return .asymmetric(
+                insertion: .modifier(
+                    active: CubeFaceModifier(angle: 88, anchor: .leading, offsetX: safeW),
+                    identity: CubeFaceModifier(angle: 0, anchor: .leading, offsetX: 0)
+                ),
+                removal: .modifier(
+                    active: CubeFaceModifier(angle: -88, anchor: .trailing, offsetX: -safeW),
+                    identity: CubeFaceModifier(angle: 0, anchor: .trailing, offsetX: 0)
+                )
+            )
+        } else {
+            return .asymmetric(
+                insertion: .modifier(
+                    active: CubeFaceModifier(angle: -88, anchor: .trailing, offsetX: -safeW),
+                    identity: CubeFaceModifier(angle: 0, anchor: .trailing, offsetX: 0)
+                ),
+                removal: .modifier(
+                    active: CubeFaceModifier(angle: 88, anchor: .leading, offsetX: safeW),
+                    identity: CubeFaceModifier(angle: 0, anchor: .leading, offsetX: 0)
+                )
+            )
+        }
+    }
+}
+
+struct DashboardView: View {
+    @ObservedObject var vm: UpdaterViewModel
+
+    private var headerBg: Color {
+        vm.isNightMode
+            ? Color(red: 0.16, green: 0.17, blue: 0.20)
+            : Color(red: 0.89, green: 0.90, blue: 0.92)
+    }
+
+    private var bodyBg: Color {
+        vm.isNightMode
+            ? Color(red: 0.11, green: 0.12, blue: 0.14)
+            : Color(red: 0.95, green: 0.96, blue: 0.97)
+    }
+
+    private var rowEvenBg: Color {
+        vm.isNightMode
+            ? Color(red: 0.12, green: 0.13, blue: 0.16)
+            : Color(red: 0.97, green: 0.97, blue: 0.98)
+    }
+
+    private var cardBg: Color {
+        vm.isNightMode
+            ? Color(red: 0.15, green: 0.16, blue: 0.19)
+            : Color.white
+    }
+
+    private var dividerColor: Color {
+        vm.isNightMode
+            ? Color(white: 0.24)
+            : Color(red: 0.82, green: 0.84, blue: 0.87)
+    }
+
+    private func rowSubtitle(_ item: DepItem) -> String {
+        let displayPath = item.appPath.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+        let archPart = item.archLabel.map { " · \($0)" } ?? ""
+        let pathPart = displayPath.map { " · \($0)" } ?? ""
+        if let broken = item.brokenReason {
+            return "\(broken)\(pathPart)"
+        }
+        return "\(item.manager)\(archPart)\(pathPart)"
+    }
+
+    @ViewBuilder
+    private var mainAppsFace: some View {
+        if vm.isScanning && vm.items.isEmpty {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("Scanning non-Apple apps in /Applications & checking Sparkle feeds...")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if vm.items.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "app.badge.checkmark")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.secondary)
+                Text("No Non-Apple Applications Found")
+                    .font(.headline)
+                Text("Install third-party apps in /Applications or ~/Applications to manage them here.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(vm.items.enumerated()), id: \.element.id) { index, item in
+                        HStack(spacing: 10) {
+                            if let path = item.appPath {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                                    .resizable()
+                                    .frame(width: 28, height: 28)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name)
+                                    .font(.headline)
+                                Text(rowSubtitle(item))
+                                    .font(.caption)
+                                    .foregroundStyle(item.brokenReason != nil ? .red : .secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+
+                            Group {
+                                if item.brokenReason != nil {
+                                    Text("Ghost Leftover")
+                                        .foregroundStyle(.red)
+                                } else if item.isPinned {
+                                    Text("\(item.installedVersion) · Pinned")
+                                        .foregroundStyle(.orange)
+                                } else if item.isOutdated {
+                                    let sameCore = DepItemCompare.compare(item.installedVersion, item.latestVersion) == 0
+                                    let leftLabel = sameCore && item.installedBuild != nil ? "\(item.installedVersion) (\(item.installedBuild!))" : item.installedVersion
+                                    let rightLabel = sameCore && item.latestBuild != nil ? "\(item.latestVersion) (\(item.latestBuild!))" : item.latestVersion
+                                    Text("\(leftLabel) -> \(rightLabel)")
+                                        .foregroundStyle(vm.isNightMode ? Color(red: 0.52, green: 0.78, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78))
+                                } else if item.installedVersion == "Unknown" && item.latestVersion != "Unknown" {
+                                    Text("Unknown -> \(item.latestVersion)")
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text(item.manager == "Built-in / Vendor Updater" ? "\(item.installedVersion) · Built-in" : "\(item.installedVersion) · Current")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+
+                            if item.brokenReason != nil {
+                                Button("Clean Up") {
+                                    vm.trashApp(item)
+                                }
+                                .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                                .help("Delete leftover stub \(item.appPath ?? item.name) from hard drive")
+                            } else {
+                                Button(item.isPinned ? "Unpin" : "Skip") {
+                                    vm.togglePin(item)
+                                }
+                                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                            }
+
+                            if item.brokenReason == nil && !vm.hasUnknownVersion(item) {
+                                Button(vm.updatingId == item.id ? "Updating..." : "Update") {
+                                    vm.updateSingle(item)
+                                }
+                                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                                .disabled(vm.isUpdating || !vm.canAutoUpdate(item))
+                                .help(vm.canAutoUpdate(item)
+                                    ? "Update \(item.name) directly (0 prompts if writable, or batched admin prompt)"
+                                    : (item.isPinned ? "Pinned — click Unpin to enable updates" : "No automated update package ready — use Official Website or Open"))
+                            }
+
+                            Button("Official Website") {
+                                vm.openWebsite(item)
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+                            .disabled(item.homepageUrl == nil && item.downloadUrl == nil)
+                            .help(item.homepageUrl ?? "Open official website")
+
+                            Button("Open") {
+                                vm.openApp(item)
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                            .disabled(item.appPath == nil || item.brokenReason != nil)
+                            .help(item.appPath != nil ? "Open \(item.name) directly" : "CLI package without a .app bundle")
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(index % 2 == 0 ? bodyBg : rowEvenBg)
+                        .contextMenu {
+                            if item.appPath != nil {
+                                Button("Reveal in Finder") {
+                                    vm.revealInFinder(item)
+                                }
+                            }
+                            if item.appPath != nil || item.manager == "Homebrew Cask" {
+                                Button("Move \(item.name) to Trash") {
+                                    let confirm = NSAlert()
+                                    confirm.alertStyle = .warning
+                                    confirm.messageText = "Move \(item.name) to Trash?"
+                                    confirm.informativeText = item.appPath != nil
+                                        ? "This deletes \(item.appPath!) to Trash (using admin permission if protected) and removes it from Xguard."
+                                        : "This removes orphaned Homebrew Cask '\(item.name)' from your hard drive."
+                                    confirm.addButton(withTitle: "Move to Trash")
+                                    confirm.addButton(withTitle: "Cancel")
+                                    if confirm.runModal() == .alertFirstButtonReturn {
+                                        vm.trashApp(item)
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle()
+                            .fill(dividerColor.opacity(0.65))
+                            .frame(height: 1)
+                    }
+                }
+            }
+        }
+    }
+
+    private var updatesCubeFace: some View {
+        let readyApps = vm.items.filter { vm.canAutoUpdate($0) }
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let fallbackActionsUrl = "https://github.com/\(vm.currentSelfUpdateRepo())/actions"
+        let ghPage = vm.pendingReleasePage.isEmpty ? fallbackActionsUrl : vm.pendingReleasePage
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Button {
+                        vm.showCubeFace(.main)
+                    } label: {
+                        Label("Apps", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Xguard Updates & Security Audit")
+                            .font(.headline)
+                        Text(vm.selfUpdateCheckedAt.map { "Installed v\(appVer) · Last checked \($0)" } ?? "Installed v\(appVer)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+
+                    if let newVer = vm.pendingReleaseVer, vm.pendingReleaseUrl != nil {
+                        Button {
+                            vm.triggerPendingSelfUpdate()
+                        } label: {
+                            Label("Update Xguard to v\(newVer)", systemImage: "arrow.down.circle.fill")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                    }
+
+                    Button {
+                        vm.checkSelfUpdatesAndSecurity()
+                    } label: {
+                        Label(vm.isCheckingSelfUpdate ? "Checking..." : "Check Again", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isCheckingSelfUpdate)
+
+                    Button("GitHub & Token…") {
+                        (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    Button("Open GitHub") {
+                        if let u = URL(string: ghPage) { NSWorkspace.shared.open(u) }
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+                }
+
+                if vm.isCheckingSelfUpdate && vm.selfUpdateRows.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Verifying code signature, vendor catalogs, Apple PMV, OSV CVEs & GitHub Releases...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 36)
+                } else {
+                    if let newVer = vm.pendingReleaseVer {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.down.app.fill")
+                                .font(.title3)
+                                .foregroundStyle(.blue)
+                            Text("Xguard v\(newVer) is ready to install from \(vm.currentSelfUpdateRepo()).")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if vm.pendingReleaseUrl != nil {
+                                Button("Install Update") {
+                                    vm.triggerPendingSelfUpdate()
+                                }
+                                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                            }
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                    }
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(vm.selfUpdateRows.enumerated()), id: \.element.id) { idx, row in
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(row.isWarning ? Color.orange : Color.green)
+                                    .frame(width: 8, height: 8)
+                                Text(row.label)
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 190, alignment: .leading)
+                                Text(row.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            if idx < vm.selfUpdateRows.count - 1 {
+                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+                            }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                    HStack(spacing: 10) {
+                        Image(systemName: readyApps.isEmpty ? "checkmark.circle.fill" : "square.stack.3d.up.fill")
+                            .foregroundStyle(readyApps.isEmpty ? .green : .blue)
+                        Text(readyApps.isEmpty
+                            ? "All managed third-party applications are up to date."
+                            : "\(readyApps.count) Mac app update(s) ready in Dependencies.")
+                            .font(.subheadline)
+                        Spacer()
+                        if !readyApps.isEmpty {
+                            Button("Update All (\(readyApps.count))") {
+                                vm.showCubeFace(.main)
+                                vm.updateAll()
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                            .disabled(vm.isUpdating)
+                        }
+                        Button("Return to Apps") {
+                            vm.showCubeFace(.main)
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private var aboutCubeFace: some View {
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let buildNum = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+        #if arch(arm64)
+        let hostArch = "Apple Silicon (arm64)"
+        #else
+        let hostArch = "Intel (x86_64)"
+        #endif
+        let repoUrl = "https://github.com/\(vm.currentSelfUpdateRepo())"
+
+        return ScrollView {
+            VStack(spacing: 16) {
+                HStack {
+                    Button {
+                        vm.showCubeFace(.main)
+                    } label: {
+                        Label("Apps", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    Spacer()
+                    Button {
+                        vm.showCubeFace(.updates)
+                    } label: {
+                        Label("Updates & CVEs", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                }
+
+                VStack(spacing: 12) {
+                    if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
+                       let previewImg = NSImage(contentsOfFile: iconPath) {
+                        Image(nsImage: previewImg)
+                            .resizable()
+                            .frame(width: 88, height: 88)
+                            .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+                    }
+
+                    Text("Xguard")
+                        .font(.system(size: 24, weight: .bold))
+
+                    Text("Version \(appVer) (Build \(buildNum)) · \(hostArch) · Universal arm64 + x86_64")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+
+                    Text("Native SwiftUI macOS updater & security guard. Inspects non-Apple apps, filters arm64/x86_64 packages accurately, verifies Apple Team ID & SHA-256 digests, and batches admin updates to minimize prompts.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 540)
+
+                    HStack(spacing: 10) {
+                        Button("Repository: \(vm.currentSelfUpdateRepo())") {
+                            if let u = URL(string: repoUrl) { NSWorkspace.shared.open(u) }
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+
+                        Button("Configure GitHub & Token…") {
+                            (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    }
+                    .padding(.top, 4)
+
+                    Text("Pure native SwiftUI & Core Animation — zero background Electron/Node overhead.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 6)
+                }
+                .padding(24)
+                .frame(maxWidth: 640)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(dividerColor, lineWidth: 1))
+            }
+            .padding(20)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
+                   let headerIcon = NSImage(contentsOfFile: iconPath) {
+                    Image(nsImage: headerIcon)
+                        .resizable()
+                        .frame(width: 32, height: 32)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Xguard")
+                        .font(.title2.bold())
+                    Text(vm.statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 8)
+
+                Button {
+                    vm.showCubeFace(.updates, toggleIfSame: true)
+                } label: {
+                    Label(vm.pendingReleaseVer != nil ? "Update!" : "Updates", systemImage: "shield.lefthalf.filled")
+                }
+                .buttonStyle(SoftActionButtonStyle(
+                    tone: vm.activeCubeFace == .updates || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
+                    isNightMode: vm.isNightMode
+                ))
+                .help("Rotate to Xguard Updates & CVE Audit (⌘U)")
+
+                Button {
+                    vm.showCubeFace(.about, toggleIfSame: true)
+                } label: {
+                    Label("About", systemImage: "info.circle")
+                }
+                .buttonStyle(SoftActionButtonStyle(
+                    tone: vm.activeCubeFace == .about ? .lightBlue : .neutralGrey,
+                    isNightMode: vm.isNightMode
+                ))
+                .help("Rotate to About Xguard")
+
+                Button {
+                    vm.toggleNightMode()
+                } label: {
+                    Label(vm.isNightMode ? "Day" : "Night", systemImage: vm.isNightMode ? "sun.max.fill" : "moon.fill")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .help(vm.isNightMode ? "Switch to Day Mode" : "Switch to Night Mode")
+
+                Button {
+                    if !vm.showLog { vm.loadScheduledLogIfNeeded() }
+                    vm.showLog.toggle()
+                } label: {
+                    Text(vm.showLog ? "Hide Log" : "Show Log")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                Button {
+                    vm.scanDependencies(forceRefresh: true)
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .disabled(vm.isScanning || vm.isUpdating)
+                .help("Empty caches and re-scan /Applications & update feeds")
+
+                Button {
+                    if vm.activeCubeFace != .main { vm.showCubeFace(.main) }
+                    vm.updateAll()
+                } label: {
+                    Label(vm.isUpdating ? "Updating..." : "Update All", systemImage: "arrow.down.circle.fill")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                .disabled(vm.isScanning || vm.isUpdating || !vm.items.contains(where: { vm.canAutoUpdate($0) }))
+            }
+            .padding(14)
+            .background(headerBg)
+
+            Rectangle()
+                .fill(dividerColor)
+                .frame(height: 1)
+
+            GeometryReader { geo in
+                ZStack {
+                    if vm.activeCubeFace == .main {
+                        mainAppsFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .main)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else if vm.activeCubeFace == .updates {
+                        updatesCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .updates)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else {
+                        aboutCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .about)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    }
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+            }
+
+            if vm.showLog {
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+                ScrollView {
+                    Text(vm.logOutput.isEmpty ? "No update output yet." : vm.logOutput)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .textSelection(.enabled)
+                }
+                .frame(height: 150)
+                .background(vm.isNightMode ? Color(red: 0.08, green: 0.09, blue: 0.11) : Color(red: 0.92, green: 0.93, blue: 0.95))
+            }
+        }
+        .background(bodyBg)
+        .preferredColorScheme(vm.isNightMode ? .dark : .light)
+        .frame(minWidth: 840, minHeight: 480)
+        .onAppear {
+            vm.loadScheduledLogIfNeeded()
+            vm.startAutoScanWatchers()
+            vm.scanDependencies(forceRefresh: true)
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow?
+    var statusItem: NSStatusItem?
+    let vm = UpdaterViewModel()
+    private var cancellables = Set<AnyCancellable>()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.appearance = NSAppearance(named: vm.isNightMode ? .darkAqua : .aqua)
+        if let previewPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
+           let dockIcon = NSImage(contentsOfFile: previewPath) {
+            NSApp.applicationIconImage = dockIcon
+        } else if let icnsPath = Bundle.main.path(forResource: "AppIcon", ofType: "icns"),
+                  let dockIcon = NSImage(contentsOfFile: icnsPath) {
+            NSApp.applicationIconImage = dockIcon
+        }
+        setupMainMenu()
+        setupStatusBar()
+        vm.startAutoScanWatchers()
+
+        let hosting = NSHostingView(rootView: DashboardView(vm: vm))
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 960, height: 580),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Xguard — macOS Dependency Updater"
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.contentView = hosting
+        win.makeKeyAndOrderFront(nil)
+        self.window = win
+        NSApp.activate(ignoringOtherApps: true)
+
+        vm.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.rebuildStatusMenu()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func makeMenuItem(_ title: String, action: Selector, key: String = "", target: AnyObject? = nil) -> NSMenuItem {
+        let m = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        m.target = target ?? self
+        return m
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+
+        let appMenu = NSMenu()
+        appMenu.addItem(makeMenuItem("About Xguard", action: #selector(showAbout)))
+        appMenu.addItem(makeMenuItem("Check for Xguard Updates & CVEs…", action: #selector(checkSelfUpdates), key: "u"))
+        appMenu.addItem(makeMenuItem("Configure Private GitHub Repo & Token…", action: #selector(configureSelfUpdateRepo)))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(makeMenuItem("Open Dashboard", action: #selector(openDashboard)))
+        appMenu.addItem(makeMenuItem("Scan Installed Apps", action: #selector(refreshUpdates), key: "r"))
+        appMenu.addItem(makeMenuItem("View Update Log…", action: #selector(openUpdateLog), key: "l"))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit Xguard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenuItem.submenu = appMenu
+
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowMenuItem.submenu = windowMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func setupStatusBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        rebuildStatusMenu()
+    }
+
+    private func rebuildStatusMenu() {
+        guard let item = statusItem else { return }
+        let outdated = vm.items.filter { $0.isOutdated && !$0.isPinned }
+        let actionable = vm.items.filter { vm.canAutoUpdate($0) }
+
+        if let button = item.button {
+            if let trayPath = Bundle.main.path(forResource: "TrayIcon", ofType: "png"),
+               let trayImg = NSImage(contentsOfFile: trayPath) {
+                trayImg.size = NSSize(width: 18, height: 18)
+                trayImg.isTemplate = false
+                button.image = trayImg
+                button.imagePosition = .imageLeading
+            } else {
+                let symbolName = vm.isUpdating || vm.isScanning
+                    ? "arrow.triangle.2.circlepath"
+                    : (outdated.isEmpty ? "checkmark.shield" : "arrow.down.circle.fill")
+                button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Xguard")
+            }
+            button.title = outdated.isEmpty ? "" : " \(outdated.count)"
+            button.toolTip = "Xguard — \(vm.statusMessage)"
+        }
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let header = NSMenuItem(title: "Xguard v\(appVer)", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        let statusLine = NSMenuItem(title: vm.statusMessage, action: nil, keyEquivalent: "")
+        statusLine.isEnabled = false
+        menu.addItem(statusLine)
+        menu.addItem(NSMenuItem.separator())
+
+        if !outdated.isEmpty {
+            let updatesHeader = NSMenuItem(title: "Available Updates (\(outdated.count)):", action: nil, keyEquivalent: "")
+            updatesHeader.isEnabled = false
+            menu.addItem(updatesHeader)
+
+            for dep in outdated.prefix(8) {
+                let row = makeMenuItem(
+                    "  \(dep.name)  (\(dep.installedVersion) -> \(dep.latestVersion))",
+                    action: #selector(menuUpdateSingle(_:))
+                )
+                row.representedObject = dep.id
+                row.isEnabled = !vm.isUpdating
+                menu.addItem(row)
+            }
+            if outdated.count > 8 {
+                let more = makeMenuItem("  +\(outdated.count - 8) more in dashboard...", action: #selector(openDashboard))
+                menu.addItem(more)
+            }
+            menu.addItem(NSMenuItem.separator())
+        }
+
+        let checkItem = makeMenuItem(
+            vm.isScanning ? "Checking for Updates..." : "Check for Updates",
+            action: #selector(refreshUpdates)
+        )
+        checkItem.isEnabled = !vm.isScanning && !vm.isUpdating
+        menu.addItem(checkItem)
+
+        let updateAllItem = makeMenuItem(
+            vm.isUpdating ? "Updating Apps..." : "Update All Ready (\(actionable.count))",
+            action: #selector(runUpdateAll)
+        )
+        updateAllItem.isEnabled = !vm.isScanning && !vm.isUpdating && !actionable.isEmpty
+        menu.addItem(updateAllItem)
+
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(makeMenuItem("Check Xguard Updates & CVEs…", action: #selector(checkSelfUpdates)))
+        menu.addItem(makeMenuItem("Open Dashboard", action: #selector(openDashboard)))
+        menu.addItem(makeMenuItem("View Update Log...", action: #selector(openUpdateLog)))
+        menu.addItem(makeMenuItem(vm.isNightMode ? "Switch to Day Mode" : "Switch to Night Mode", action: #selector(toggleTheme)))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "Quit Xguard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+
+        item.menu = menu
+    }
+
+    @objc private func showAbout() {
+        openDashboard()
+        vm.showCubeFace(.about)
+    }
+
+    @objc private func checkSelfUpdates() {
+        openDashboard()
+        vm.showCubeFace(.updates)
+        vm.checkSelfUpdatesAndSecurity()
+    }
+
+    @objc func configureSelfUpdateRepo() {
+        let hasToken = vm.hasGitHubToken()
+        let alert = NSAlert()
+        alert.messageText = "Private GitHub Self-Update Settings"
+        alert.informativeText = "Enter your private GitHub repo (owner/repo) and an optional Fine-Grained PAT scoped strictly to 'Contents: Read-only' for that single repo. Stored encrypted in your macOS Keychain."
+
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 340, height: 84))
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+
+        let repoLabel = NSTextField(labelWithString: "GitHub Repository (owner/repo):")
+        repoLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let repoField = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 22))
+        repoField.stringValue = vm.currentSelfUpdateRepo()
+
+        let tokenLabel = NSTextField(labelWithString: "Private Read-Only GitHub Token (macOS Keychain):")
+        tokenLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let tokenField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 22))
+        tokenField.placeholderString = hasToken
+            ? "Saved in Keychain (leave blank to keep existing)"
+            : "Paste github_pat_... (Contents: Read-only)"
+
+        stack.addArrangedSubview(repoLabel)
+        stack.addArrangedSubview(repoField)
+        stack.addArrangedSubview(tokenLabel)
+        stack.addArrangedSubview(tokenField)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        repoField.widthAnchor.constraint(equalToConstant: 340).isActive = true
+        tokenField.widthAnchor.constraint(equalToConstant: 340).isActive = true
+
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Save")
+        if hasToken {
+            alert.addButton(withTitle: "Clear Saved Token")
+        }
+        alert.addButton(withTitle: "Cancel")
+
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            vm.setSelfUpdateRepo(repoField.stringValue)
+            let enteredToken = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !enteredToken.isEmpty {
+                let ok = vm.saveGitHubToken(enteredToken)
+                vm.statusMessage = ok
+                    ? "Saved private GitHub repo & Keychain token."
+                    : "Repo saved, but Keychain token write failed."
+            } else {
+                vm.statusMessage = "Updated self-update repo to \(vm.currentSelfUpdateRepo())."
+            }
+        } else if hasToken && resp == .alertSecondButtonReturn {
+            vm.saveGitHubToken("")
+            vm.statusMessage = "Removed GitHub token from macOS Keychain."
+        }
+    }
+
+    @objc private func toggleTheme() {
+        vm.toggleNightMode()
+    }
+
+    @objc private func openDashboard() {
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func openUpdateLog() {
+        vm.loadScheduledLogIfNeeded()
+        vm.showLog = true
+        openDashboard()
+    }
+
+    @objc private func refreshUpdates() {
+        vm.scanDependencies(forceRefresh: true)
+    }
+
+    @objc private func runUpdateAll() {
+        vm.updateAll()
+    }
+
+    @objc private func menuUpdateSingle(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let target = vm.items.first(where: { $0.id == id }) else {
+            openDashboard()
+            return
+        }
+        vm.updateSingle(target)
+        openUpdateLog()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            openDashboard()
+        }
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
+EOF_SWIFT
+
+echo "Compiling Universal SwiftUI GUI for arm64 and x86_64..."
+swiftc -Onone -swift-version 5 -target arm64-apple-macos14.0 "$WORK_DIR/main.swift" -o "$WORK_DIR/$APP_NAME-arm64"
+swiftc -Onone -swift-version 5 -target x86_64-apple-macos14.0 "$WORK_DIR/main.swift" -o "$WORK_DIR/$APP_NAME-x86_64"
+lipo -create -output "$APP_DIR/Contents/MacOS/$APP_NAME" "$WORK_DIR/$APP_NAME-arm64" "$WORK_DIR/$APP_NAME-x86_64"
+chmod +x "$APP_DIR/Contents/MacOS/$APP_NAME"
+
+echo "Universal architectures verified: $(lipo -archs "$APP_DIR/Contents/MacOS/$APP_NAME")"
+
+# 2. Bundle AppIcon.icns, AppPreviewIcon.png, and TrayIcon.png (cat-eye icon in Dock, Applications, Header & Tray)
+cat <<'EOF_EYE_B64' > "$WORK_DIR/cat_eye.b64"
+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
+EOF_EYE_B64
+(base64 -D -i "$WORK_DIR/cat_eye.b64" -o "$WORK_DIR/cat_eye_source.jpg" 2>/dev/null || base64 -d "$WORK_DIR/cat_eye.b64" > "$WORK_DIR/cat_eye_source.jpg")
+
+cat <<'EOF_ICON' > "$WORK_DIR/make_icon.swift"
+import AppKit
+import Foundation
+
+let outDir = CommandLine.arguments[1]
+let srcPath = CommandLine.arguments[2]
+let trayOut = CommandLine.arguments[3]
+let previewOut = CommandLine.arguments[4]
+let srcImage = NSImage(contentsOfFile: srcPath)
+
+func renderSquircleIcon(px: Int, padRatio: CGFloat, rimWidthRatio: CGFloat) -> Data? {
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+
+    let s = CGFloat(px)
+    let pad = s * padRatio
+    let cardRect = NSRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
+    let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: cardRect.width * 0.225, yRadius: cardRect.height * 0.225)
+
+    if padRatio >= 0.05 && px >= 64 {
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor(calibratedWhite: 0.0, alpha: 0.35)
+        shadow.shadowOffset = NSSize(width: 0, height: -s * 0.015)
+        shadow.shadowBlurRadius = s * 0.03
+        shadow.set()
+        NSColor(calibratedWhite: 0.15, alpha: 1.0).setFill()
+        cardPath.fill()
+        NSShadow().set()
+    }
+
+    NSGraphicsContext.current?.saveGraphicsState()
+    cardPath.addClip()
+    if let img = srcImage {
+        let zoom = cardRect.insetBy(dx: -cardRect.width * 0.015, dy: -cardRect.height * 0.015)
+        img.draw(in: zoom, from: .zero, operation: .sourceOver, fraction: 1.0)
+    } else {
+        NSColor(calibratedRed: 0.14, green: 0.22, blue: 0.34, alpha: 1.0).setFill()
+        cardPath.fill()
+    }
+    NSGraphicsContext.current?.restoreGraphicsState()
+
+    NSColor(calibratedWhite: 0.88, alpha: 0.92).setStroke()
+    cardPath.lineWidth = max(1.0, s * rimWidthRatio)
+    cardPath.stroke()
+
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.representation(using: .png, properties: [:])
+}
+
+let entries: [(String, Int)] = [
+    ("icon_16x16.png", 16), ("icon_16x16@2x.png", 32),
+    ("icon_32x32.png", 32), ("icon_32x32@2x.png", 64),
+    ("icon_128x128.png", 128), ("icon_128x128@2x.png", 256),
+    ("icon_256x256.png", 256), ("icon_256x256@2x.png", 512),
+    ("icon_512x512.png", 512), ("icon_512x512@2x.png", 1024),
+]
+
+for (filename, px) in entries {
+    if let png = renderSquircleIcon(px: px, padRatio: 0.08, rimWidthRatio: 0.022) {
+        try? png.write(to: URL(fileURLWithPath: outDir + "/" + filename))
+    }
+}
+if let trayPng = renderSquircleIcon(px: 44, padRatio: 0.04, rimWidthRatio: 0.035) {
+    try? trayPng.write(to: URL(fileURLWithPath: trayOut))
+}
+if let previewPng = renderSquircleIcon(px: 128, padRatio: 0.06, rimWidthRatio: 0.025) {
+    try? previewPng.write(to: URL(fileURLWithPath: previewOut))
+}
+EOF_ICON
+
+mkdir -p "$WORK_DIR/AppIcon.iconset"
+swift "$WORK_DIR/make_icon.swift" "$WORK_DIR/AppIcon.iconset" "$WORK_DIR/cat_eye_source.jpg" "$APP_DIR/Contents/Resources/TrayIcon.png" "$APP_DIR/Contents/Resources/AppPreviewIcon.png"
+
+if [[ -f "./AppIcon.icns" ]]; then
+  echo "Using custom ./AppIcon.icns"
+  cp "./AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+elif [[ -f "./AppIcon.png" || -f "./icon.png" ]]; then
+  CUSTOM_PNG="./AppIcon.png"
+  [[ -f "./icon.png" ]] && [[ ! -f "./AppIcon.png" ]] && CUSTOM_PNG="./icon.png"
+  echo "Converting custom $CUSTOM_PNG to AppIcon.icns..."
+  for sz in 16 32 128 256 512; do
+    dbl=$((sz * 2))
+    sips -s format png -z "$sz" "$sz" "$CUSTOM_PNG" --out "$WORK_DIR/AppIcon.iconset/icon_${sz}x${sz}.png" >/dev/null
+    sips -s format png -z "$dbl" "$dbl" "$CUSTOM_PNG" --out "$WORK_DIR/AppIcon.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$WORK_DIR/AppIcon.iconset" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+else
+  iconutil -c icns "$WORK_DIR/AppIcon.iconset" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
+
+# 3. Bundle Info.plist, updater script, and LaunchAgent template
+cat <<EOF_INFO > "$APP_DIR/Contents/Info.plist"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key>
+  <string>$APP_NAME</string>
+  <key>CFBundleExecutable</key>
+  <string>$APP_NAME</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>$BUNDLE_ID</string>
+  <key>CFBundleName</key>
+  <string>$APP_NAME</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$VERSION</string>
+  <key>CFBundleVersion</key>
+  <string>$BUILD_NUMBER</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>LSArchitecturePriority</key>
+  <array>
+    <string>arm64</string>
+    <string>x86_64</string>
+  </array>
+</dict>
+</plist>
+EOF_INFO
+
+cat <<'EOF_SCRIPT' > "$APP_DIR/Contents/Resources/sequoia-autoupdate.sh"
+#!/bin/zsh
+# Xguard Automated Dependency Updater for macOS Sequoia (15.x)
+# Generated for Universal (Apple Silicon arm64 + Intel x86_64) macOS launchd execution
+set -uo pipefail
+
+if [[ "$(uname -m)" == "arm64" && -d /opt/homebrew ]]; then
+  export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+else
+  export PATH="/usr/local/bin:/usr/local/sbin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+fi
+LOG_FILE="$HOME/Library/Logs/sequoiaguard.log"
+LOCK_FILE="/tmp/com.sequoia.depguard.lock"
+BACKUP_DIR="$HOME/.config/sequoiaguard/backups"
+mkdir -p "$(dirname "$LOG_FILE")" "$BACKUP_DIR"
+
+log() {
+  printf "[%s] %s\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$1" | tee -a "$LOG_FILE"
+}
+
+notify_macos() {
+  local title="$1"
+  local msg="$2"
+  osascript -e "display notification \"$msg\" with title \"$title\"" 2>/dev/null || true
+}
+
+# Prevent concurrent runs
+if [[ -f "$LOCK_FILE" ]] && kill -0 "$(cat "$LOCK_FILE" 2>/dev/null)" 2>/dev/null; then
+  log "Another update cycle is already running. Exiting."
+  exit 0
+fi
+echo $$ > "$LOCK_FILE"
+trap 'rm -f "$LOCK_FILE"' EXIT
+
+# Battery protection for MacBooks on macOS Sequoia
+if pmset -g batt | grep -q "Battery Power"; then
+  log "Running on battery power; deferring upgrades until AC power is connected."
+  exit 0
+fi
+
+# Verify network reachability before invoking package managers
+if ! scutil -r formulae.brew.sh 2>/dev/null | grep -q "Reachable"; then
+  log "Network unavailable; skipping scheduled update."
+  exit 0
+fi
+
+UPDATED_COUNT=0
+SECURITY_ALERT=0
+log "Starting macOS Sequoia dependency maintenance cycle..."
+
+# Keep system awake only while active upgrades execute
+caffeinate -is -w $$ &
+
+# Update standalone non-Apple .app bundles with Sparkle feeds (stock macOS tools only — no Xcode/Homebrew needed)
+EXCLUDED_APPS_LIST=$(cat <<'EOF_EXCLUDED'
+
+EOF_EXCLUDED
+)
+HOST_OS_VER=$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "15.0")
+HOST_ARCH=$(uname -m)
+ver_cmp() {
+  /usr/bin/osascript -l JavaScript - "$1" "$2" <<'EOF_VCMP'
+function run(argv) {
+  const t = (v) => (String(v || "0").match(/\d+/g) || [0]).map(Number);
+  const a = t(argv[0]), b = t(argv[1]), n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) { if ((a[i]||0) < (b[i]||0)) return "-1"; if ((a[i]||0) > (b[i]||0)) return "1"; }
+  return "0";
+}
+EOF_VCMP
+}
+parse_sparkle_update() {
+  local xml_file="$1"
+  local current_ver="$2"
+  local host_os="$3"
+  local host_arch="$4"
+  /usr/bin/osascript -l JavaScript - "$xml_file" "$current_ver" "$host_os" "$host_arch" <<'EOF_JXA'
+ObjC.import("Foundation");
+function run(argv) {
+  const xmlPath = argv[0];
+  const curVer = argv[1] || "0";
+  const hostOs = argv[2] || "15.0";
+  const hostArch = argv[3] || "x86_64";
+  const isArmHost = hostArch === "arm64";
+  const verTuple = (v) => (String(v).match(/\d+/g) || [0]).map(Number);
+  const cmpVer = (a, b) => {
+    const pa = verTuple(a), pb = verTuple(b), n = Math.max(pa.length, pb.length);
+    for (let i = 0; i < n; i++) {
+      const va = pa[i] || 0, vb = pb[i] || 0;
+      if (va < vb) return -1; if (va > vb) return 1;
+    }
+    return 0;
+  };
+  const isPreVer = (s) => /(?:^|[._-])(alpha|beta|rc|pre|pretest|preview|canary|nightly|snapshot|dev)(?:[0-9._-]|$)|\d+(?:\.\d+)+(?:a|b|rc)\d+/i.test(String(s || ""));
+  const archScore = (url, archAttr) => {
+    const u = String(url || "").toLowerCase();
+    const a = String(archAttr || "").toLowerCase();
+    if (u.includes(".delta") || u.includes("delta.") || isPreVer(u)) return -10;
+    const armTag = /(?:arm64|aarch64|apple[-_]?silicon|applesilicon|[-_\/]arm(?:[._\/]|$)|[-_]m[1-4](?:[._\/]|$))/.test(a + " " + u);
+    const intelTag = /(?:x86_64|x64|amd64|[-_\/]intel(?:[._\/]|$))/.test(a + " " + u) || a.includes("intel");
+    const uniTag = (a + " " + u).includes("universal") || (armTag && intelTag);
+    if (!isArmHost) {
+      if (armTag && !uniTag && !intelTag) return -10;
+      if (intelTag) return 6;
+      if (uniTag) return 5;
+      return 1;
+    } else {
+      if (armTag) return 6;
+      if (uniTag) return 5;
+      if (intelTag && !uniTag && !armTag) return -5;
+      return 1;
+    }
+  };
+  const textOf = (node, xpath) => {
+    const arr = node.nodesForXPathError(xpath, null);
+    if (!arr || arr.isNil() || arr.count === 0) return "";
+    return String(ObjC.unwrap(arr.objectAtIndex(0).stringValue) || "").trim();
+  };
+  const data = $.NSData.dataWithContentsOfFile(xmlPath);
+  if (!data || data.isNil()) return "";
+  const doc = $.NSXMLDocument.alloc.initWithDataOptionsError(data, 0, null);
+  if (!doc || doc.isNil()) return "";
+  const items = doc.nodesForXPathError("//item", null);
+  if (!items || items.isNil()) return "";
+  let bestVer = "", bestUrl = "", bestScore = -1;
+  for (let i = 0; i < items.count; i++) {
+    const item = items.objectAtIndex(i);
+    const channel = textOf(item, "*[local-name()='channel']");
+    if (channel && !["release", "stable", "default"].includes(channel.toLowerCase())) continue;
+    const minOs = textOf(item, "*[local-name()='minimumSystemVersion']");
+    if (minOs && cmpVer(hostOs, minOs) < 0) continue;
+    const maxOs = textOf(item, "*[local-name()='maximumSystemVersion']");
+    if (maxOs && cmpVer(hostOs, maxOs) > 0) continue;
+    const encs = item.nodesForXPathError(".//enclosure", null);
+    if (!encs || encs.isNil()) continue;
+    for (let j = 0; j < encs.count; j++) {
+      const el = encs.objectAtIndex(j);
+      const urlAttr = el.attributeForName("url");
+      const svAttr = el.attributeForName("sparkle:shortVersionString") || el.attributeForName("sparkle:version");
+      const encMinAttr = el.attributeForName("sparkle:minimumSystemVersion");
+      const encArchAttr = el.attributeForName("sparkle:architecture") || el.attributeForName("architecture");
+      if (!urlAttr || !svAttr) continue;
+      const encMin = encMinAttr ? ObjC.unwrap(encMinAttr.stringValue) : "";
+      if (encMin && cmpVer(hostOs, encMin) < 0) continue;
+      const url = ObjC.unwrap(urlAttr.stringValue);
+      const urlPath = url.split("?")[0].toLowerCase();
+      const sv = ObjC.unwrap(svAttr.stringValue);
+      if (isPreVer(sv)) continue;
+      const sc = archScore(url, encArchAttr ? ObjC.unwrap(encArchAttr.stringValue) : "");
+      if (sc >= 0 && url.startsWith("https://") && (urlPath.endsWith(".zip") || urlPath.endsWith(".dmg")) && sv) {
+        const cmp = bestVer ? cmpVer(sv, bestVer) : 1;
+        if (!bestVer || cmp > 0 || (cmp === 0 && sc > bestScore)) { bestVer = sv; bestUrl = url; bestScore = sc; }
+      }
+    }
+  }
+  if (!bestVer || cmpVer(bestVer, curVer) <= 0) return "";
+  return bestVer + "|" + bestUrl;
+}
+EOF_JXA
+}
+
+for app_dir in /Applications/*.app(N) "$HOME"/Applications/*.app(N); do
+  [[ -d "$app_dir" ]] || continue
+  plist="$app_dir/Contents/Info.plist"
+  [[ -f "$plist" ]] || continue
+  bid=$(/usr/bin/plutil -extract CFBundleIdentifier raw "$plist" 2>/dev/null || true)
+  [[ -z "$bid" || "$bid" == com.apple.* || "$bid" == "com.sequoia.depguard" ]] && continue
+  app_name=$(/usr/bin/plutil -extract CFBundleDisplayName raw "$plist" 2>/dev/null || /usr/bin/plutil -extract CFBundleName raw "$plist" 2>/dev/null || basename "$app_dir" .app)
+  if [[ -n "$EXCLUDED_APPS_LIST" ]] && echo "$EXCLUDED_APPS_LIST" | grep -Fxiq "$app_name"; then
+    continue
+  fi
+  feed=$(/usr/bin/plutil -extract SUFeedURL raw "$plist" 2>/dev/null || true)
+  [[ "$feed" == https://* ]] || continue
+  cur_ver=$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist" 2>/dev/null || /usr/bin/plutil -extract CFBundleVersion raw "$plist" 2>/dev/null || echo "0")
+  xml_tmp=$(mktemp /tmp/sg-feed.XXXXXX)
+  if ! /usr/bin/curl -fsSL --max-time 10 -A "Xguard/1.0" "$feed" -o "$xml_tmp" 2>/dev/null; then
+    rm -f "$xml_tmp"
+    continue
+  fi
+  match=$(parse_sparkle_update "$xml_tmp" "$cur_ver" "$HOST_OS_VER" "$HOST_ARCH" 2>/dev/null || true)
+  rm -f "$xml_tmp"
+  [[ -n "$match" ]] || continue
+  best_ver="${match%%|*}"
+  best_url="${match#*|}"
+  old_team=$(/usr/bin/codesign -dv --verbose=4 "$app_dir" 2>&1 | sed -n "s/^TeamIdentifier=//p" | head -n 1)
+  [[ -n "$old_team" ]] || continue
+  work_tmp=$(mktemp -d /tmp/sg-upd.XXXXXX)
+  arc="$work_tmp/update.${best_url##*.}"
+  if ! /usr/bin/curl -fsSL --max-time 120 "$best_url" -o "$arc" 2>/dev/null; then
+    rm -rf "$work_tmp"
+    continue
+  fi
+  ext_dir="$work_tmp/ext"
+  mkdir -p "$ext_dir"
+  mounted=0
+  if [[ "$arc" == *.zip ]]; then
+    /usr/bin/ditto -xk "$arc" "$ext_dir" 2>/dev/null || { rm -rf "$work_tmp"; continue; }
+  else
+    /usr/bin/hdiutil attach -nobrowse -quiet -mountpoint "$ext_dir" "$arc" 2>/dev/null || { rm -rf "$work_tmp"; continue; }
+    mounted=1
+  fi
+  cand="$ext_dir/$(basename "$app_dir")"
+  if [[ ! -d "$cand" ]]; then
+    cand=$(find "$ext_dir" -maxdepth 2 -name "*.app" -type d | head -n 1)
+  fi
+  compat_ok=1
+  if [[ -n "$cand" && -d "$cand" ]]; then
+    cand_min_os=$(/usr/bin/plutil -extract LSMinimumSystemVersion raw "$cand/Contents/Info.plist" 2>/dev/null || true)
+    if [[ -n "$cand_min_os" && "$(ver_cmp "$HOST_OS_VER" "$cand_min_os")" == "-1" ]]; then
+      log "Skipped $app_name $best_ver: requires macOS $cand_min_os (this Mac runs $HOST_OS_VER)"
+      compat_ok=0
+    fi
+    cand_exec=$(/usr/bin/plutil -extract CFBundleExecutable raw "$cand/Contents/Info.plist" 2>/dev/null || true)
+    if [[ "$compat_ok" -eq 1 && -n "$cand_exec" && -f "$cand/Contents/MacOS/$cand_exec" ]]; then
+      cand_archs=$(/usr/bin/lipo -archs "$cand/Contents/MacOS/$cand_exec" 2>/dev/null || true)
+      if [[ "$HOST_ARCH" == "x86_64" ]] && ! echo "$cand_archs" | grep -qw "x86_64"; then
+        log "Skipped $app_name $best_ver: update does not include Intel x86_64 binary ($cand_archs)"
+        compat_ok=0
+      elif [[ "$HOST_ARCH" == "arm64" ]] && ! echo "$cand_archs" | grep -qw "arm64"; then
+        cur_exec=$(/usr/bin/plutil -extract CFBundleExecutable raw "$app_dir/Contents/Info.plist" 2>/dev/null || true)
+        cur_archs=$([[ -n "$cur_exec" && -f "$app_dir/Contents/MacOS/$cur_exec" ]] && /usr/bin/lipo -archs "$app_dir/Contents/MacOS/$cur_exec" 2>/dev/null || true)
+        if echo "$cur_archs" | grep -qw "arm64"; then
+          log "Skipped $app_name $best_ver: update lacks Apple Silicon arm64 binary ($cand_archs)"
+          compat_ok=0
+        fi
+      fi
+    fi
+  else
+    compat_ok=0
+  fi
+  if [[ "$compat_ok" -eq 1 ]] && /usr/bin/codesign --verify --deep --strict "$cand" >/dev/null 2>&1; then
+    new_team=$(/usr/bin/codesign -dv --verbose=4 "$cand" 2>&1 | sed -n "s/^TeamIdentifier=//p" | head -n 1)
+    if [[ "$new_team" == "$old_team" && -w "$(dirname "$app_dir")" && -w "$app_dir" ]]; then
+      backup_target="$BACKUP_DIR/$(basename "$app_dir" .app)-$cur_ver-$(date +%s).app"
+      mv "$app_dir" "$backup_target" && /usr/bin/ditto "$cand" "$app_dir" && UPDATED_COUNT=$((UPDATED_COUNT + 1)) && log "Updated $app_name: $cur_ver -> $best_ver (previous version backed up in $BACKUP_DIR)"
+    fi
+  fi
+  if [[ "$mounted" -eq 1 ]]; then
+    /usr/bin/hdiutil detach "$ext_dir" -quiet 2>/dev/null || true
+  fi
+  rm -rf "$work_tmp"
+done
+
+if command -v mas >/dev/null 2>&1; then
+  MAS_OUTDATED=$(mas outdated)
+  if [[ -n "$MAS_OUTDATED" ]]; then
+    log "Upgrading Mac App Store apps..."
+    mas upgrade >>"$LOG_FILE" 2>&1 || true
+    UPDATED_COUNT=$((UPDATED_COUNT + 1))
+  fi
+fi
+
+log "Completed maintenance cycle. Packages updated: $UPDATED_COUNT"
+if [[ "$UPDATED_COUNT" -gt 0 ]]; then
+  notify_macos "Xguard" "Updated $UPDATED_COUNT third-party dependencies on macOS Sequoia."
+fi
+EOF_SCRIPT
+chmod +x "$APP_DIR/Contents/Resources/sequoia-autoupdate.sh"
+
+cat <<'EOF_PLIST' > "$APP_DIR/Contents/Resources/$BUNDLE_ID.plist"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.sequoia.depguard</string>
+
+    <key>ProgramArguments</key>
+    <array>
+      <string>/bin/zsh</string>
+      <string>-c</string>
+      <string>/Users/YOUR_USERNAME/.local/bin/sequoia-autoupdate.sh</string>
+    </array>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+      <key>Weekday</key>
+      <integer>0</integer>
+      <key>Hour</key>
+      <integer>3</integer>
+      <key>Minute</key>
+      <integer>15</integer>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>Nice</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/sequoiaguard.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/sequoiaguard.log</string>
+</dict>
+</plist>
+EOF_PLIST
+
+# Ad-hoc sign the .app bundle so macOS Sequoia Gatekeeper accepts local execution
+codesign --force --deep --sign - "$APP_DIR"
+
+# 3. Postinstall script to configure LaunchAgent & remove legacy SequoiaGuard.app
+cat <<'EOF_POST' > "$PKG_SCRIPTS/postinstall"
+#!/bin/zsh
+set -euo pipefail
+
+# Clean up legacy SequoiaGuard.app bundle if upgrading from earlier name
+if [[ -d "/Applications/SequoiaGuard.app" ]]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "/Applications/SequoiaGuard.app" >/dev/null 2>&1 || true
+  rm -rf "/Applications/SequoiaGuard.app"
+fi
+
+CONSOLE_USER="$(stat -f%Su /dev/console)"
+if [[ -z "$CONSOLE_USER" || "$CONSOLE_USER" == "loginwindow" || "$CONSOLE_USER" == "root" ]]; then
+  echo "No active GUI user session; skipping per-user LaunchAgent bootstrap."
+  exit 0
+fi
+USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}')"
+USER_UID="$(id -u "$CONSOLE_USER")"
+
+mkdir -p "$USER_HOME/.local/bin" "$USER_HOME/Library/LaunchAgents" "$USER_HOME/Library/Logs"
+cp "/Applications/Xguard.app/Contents/Resources/sequoia-autoupdate.sh" "$USER_HOME/.local/bin/sequoia-autoupdate.sh"
+chmod +x "$USER_HOME/.local/bin/sequoia-autoupdate.sh"
+
+sed "s|/Users/YOUR_USERNAME|$USER_HOME|g" "/Applications/Xguard.app/Contents/Resources/com.sequoia.depguard.plist" > "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
+chown -R "$CONSOLE_USER":staff "$USER_HOME/.local/bin/sequoia-autoupdate.sh" "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
+
+launchctl bootout "gui/$USER_UID/com.sequoia.depguard" 2>/dev/null || true
+launchctl bootstrap "gui/$USER_UID" "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
+exit 0
+EOF_POST
+chmod +x "$PKG_SCRIPTS/postinstall"
+
+# 4. Build component .pkg and Universal product archive .pkg
+pkgbuild \
+  --root "$WORK_DIR/payload" \
+  --scripts "$PKG_SCRIPTS" \
+  --identifier "$BUNDLE_ID" \
+  --version "$VERSION" \
+  "$WORK_DIR/Xguard-component.pkg"
+
+mkdir -p "$(dirname "$OUT_PKG")"
+productbuild \
+  --package "$WORK_DIR/Xguard-component.pkg" \
+  "$OUT_PKG"
+
+echo ""
+echo "Built Universal installer package: $OUT_PKG"
+echo "Run Xguard-Universal.pkg to install /Applications/Xguard.app and configure scheduled LaunchAgent updates."
