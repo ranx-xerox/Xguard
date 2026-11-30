@@ -3431,7 +3431,7 @@ struct DashboardView: View {
                                     .font(.headline)
                                 Text(rowSubtitle(item))
                                     .font(.caption)
-                                    .foregroundStyle(item.brokenReason != nil ? .red : .secondary)
+                                    .foregroundStyle(item.brokenReason != nil ? Color.red : Color.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
@@ -3858,7 +3858,7 @@ struct DashboardView: View {
     private func snapshotRowView(_ snap: ApfsSnapshotItem) -> some View {
         HStack(spacing: 12) {
             Image(systemName: snap.isProtectedOS ? "lock.shield.fill" : "clock.arrow.circlepath")
-                .foregroundStyle(snap.isProtectedOS ? .secondary : .blue)
+                .foregroundStyle(snap.isProtectedOS ? Color.secondary : Color.blue)
                 .frame(width: 22)
 
             VStack(alignment: .leading, spacing: 2) {
