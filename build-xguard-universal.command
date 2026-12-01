@@ -464,8 +464,18 @@ enum DepItemCompare {
 enum CubeFace: Int, Equatable {
     case main = 0
     case snapshots = 1
-    case updates = 2
-    case about = 3
+    case backups = 2
+    case updates = 3
+    case about = 4
+}
+
+enum AppFilterMode: String, CaseIterable, Identifiable {
+    case all = "All"
+    case updates = "Updates Ready"
+    case cli = "CLI"
+    case pinned = "Pinned"
+    case ghost = "Ghost"
+    var id: String { rawValue }
 }
 
 struct SelfUpdateAuditRow: Identifiable {
@@ -487,6 +497,18 @@ struct ApfsSnapshotItem: Identifiable {
     let isProtectedOS: Bool
 }
 
+struct BackupBundleItem: Identifiable {
+    let id: String
+    let bundleName: String
+    let appDisplayName: String
+    let versionLabel: String
+    let backupPath: String
+    let targetRestorePath: String
+    let dateLabel: String
+    let timestamp: TimeInterval
+    let sizeLabel: String
+}
+
 final class UpdaterViewModel: ObservableObject {
     @Published var items: [DepItem] = []
     @Published var isScanning = false
@@ -499,22 +521,32 @@ final class UpdaterViewModel: ObservableObject {
     @Published var isNightMode: Bool = UserDefaults.standard.bool(forKey: "SequoiaGuardNightMode")
     @Published var activeCubeFace: CubeFace = .main
     @Published var cubeForward: Bool = true
+    @Published var searchText: String = ""
+    @Published var filterMode: AppFilterMode = .all
     @Published var isCheckingSelfUpdate: Bool = false
     @Published var selfUpdateRows: [SelfUpdateAuditRow] = []
     @Published var selfUpdateCheckedAt: String? = nil
     @Published var selfSignedOk: Bool = true
     @Published var pendingReleaseVer: String? = nil
     @Published var pendingReleaseUrl: String? = nil
+    @Published var pendingReleaseShaUrl: String? = nil
+    @Published var pendingReleaseShaUseAuth: Bool = false
     @Published var pendingReleaseIsPkg: Bool = false
     @Published var pendingReleaseUseAuth: Bool = false
     @Published var pendingReleasePage: String = ""
     @Published var pendingNeedsToken: Bool = false
     @Published var firewallEnabled: Bool? = nil
     @Published var firewallDetail: String = "Checking macOS Firewall..."
+    @Published var stealthEnabled: Bool? = nil
+    @Published var stealthDetail: String = "Checking Firewall Stealth Mode..."
     @Published var gatekeeperEnabled: Bool? = nil
     @Published var gatekeeperDetail: String = "Checking Gatekeeper..."
     @Published var xprotectEnabled: Bool? = nil
     @Published var xprotectDetail: String = "Checking XProtect..."
+    @Published var fileVaultEnabled: Bool? = nil
+    @Published var fileVaultDetail: String = "Checking FileVault..."
+    @Published var sipEnabled: Bool? = nil
+    @Published var sipDetail: String = "Checking SIP..."
     @Published var showHiddenFinderFiles: Bool = false
     @Published var isTogglingHiddenFiles: Bool = false
     @Published var edgeSnapEnabled: Bool = false
@@ -524,6 +556,11 @@ final class UpdaterViewModel: ObservableObject {
     @Published var isDeletingSnapshot: Bool = false
     @Published var deletingSnapshotId: String? = nil
     @Published var apfsStatusNote: String? = nil
+    @Published var backupItems: [BackupBundleItem] = []
+    @Published var isLoadingBackups: Bool = false
+    @Published var isRestoringBackup: Bool = false
+    @Published var activeBackupId: String? = nil
+    @Published var backupStatusNote: String? = nil
 
     private let includeHomebrew = false
     private let includeMas = true
@@ -619,6 +656,8 @@ final class UpdaterViewModel: ObservableObject {
                 checkSelfUpdatesAndSecurity()
             } else if resolved == .snapshots && !isLoadingSnapshots {
                 loadApfsSnapshots()
+            } else if resolved == .backups && !isLoadingBackups {
+                loadBackups()
             }
             return
         }
@@ -640,7 +679,44 @@ final class UpdaterViewModel: ObservableObject {
                 self.checkSelfUpdatesAndSecurity()
             } else if resolved == .snapshots && !self.isLoadingSnapshots {
                 self.loadApfsSnapshots()
+            } else if resolved == .backups && !self.isLoadingBackups {
+                self.loadBackups()
             }
+        }
+    }
+
+    var filteredItems: [DepItem] {
+        let base: [DepItem]
+        switch filterMode {
+        case .all:
+            base = items
+        case .updates:
+            base = items.filter { $0.isOutdated && !$0.isPinned && $0.brokenReason == nil }
+        case .cli:
+            base = items.filter { $0.manager == "Homebrew Formula" || ($0.appPath == nil && $0.brokenReason == nil) }
+        case .pinned:
+            base = items.filter { $0.isPinned }
+        case .ghost:
+            base = items.filter { $0.brokenReason != nil }
+        }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return base }
+        return base.filter { item in
+            item.name.lowercased().contains(q)
+                || item.manager.lowercased().contains(q)
+                || (item.appPath?.lowercased().contains(q) ?? false)
+                || item.installedVersion.lowercased().contains(q)
+                || item.latestVersion.lowercased().contains(q)
+        }
+    }
+
+    func countForFilter(_ mode: AppFilterMode) -> Int {
+        switch mode {
+        case .all: return items.count
+        case .updates: return items.filter { $0.isOutdated && !$0.isPinned && $0.brokenReason == nil }.count
+        case .cli: return items.filter { $0.manager == "Homebrew Formula" || ($0.appPath == nil && $0.brokenReason == nil) }.count
+        case .pinned: return items.filter { $0.isPinned }.count
+        case .ghost: return items.filter { $0.brokenReason != nil }.count
         }
     }
 
@@ -1685,13 +1761,14 @@ final class UpdaterViewModel: ObservableObject {
             group.wait()
 
             // 3. Process Homebrew formulae & clean orphaned Casks whose .app/.suite was deleted from disk
+            let sharedPinnedSet = self.loadPinnedSet()
             for f in brewFormulae {
                 guard let name = f["name"] as? String else { continue }
                 let installedList = f["installed"] as? [[String: Any]]
                 let installed = (installedList?.first?["version"] as? String) ?? "installed"
                 let latest = (f["versions"] as? [String: Any])?["stable"] as? String ?? installed
                 let outdated = f["outdated"] as? Bool ?? false
-                let pinned = f["pinned"] as? Bool ?? false
+                let pinned = (f["pinned"] as? Bool ?? false) || sharedPinnedSet.contains(name.lowercased())
                 found.append(DepItem(
                     id: "brew-formula:\(name)",
                     name: name,
@@ -2479,10 +2556,18 @@ final class UpdaterViewModel: ObservableObject {
         NSApp.terminate(nil)
     }
 
-    private func installSelfUpdate(downloadUrl: String, newVersion: String, usePrivateAuth: Bool, isPkg: Bool) {
+    private func installSelfUpdate(
+        downloadUrl: String,
+        newVersion: String,
+        usePrivateAuth: Bool,
+        isPkg: Bool,
+        shaUrl: String?,
+        shaUseAuth: Bool
+    ) {
         let currentAppPath = Bundle.main.bundlePath
         let expectedBundleId = Bundle.main.bundleIdentifier ?? "com.sequoia.depguard"
         let token = usePrivateAuth ? loadGitHubToken() : nil
+        let shaToken = shaUseAuth ? (token ?? loadGitHubToken()) : nil
         statusMessage = "Downloading Xguard v\(newVersion)..."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -2499,6 +2584,47 @@ final class UpdaterViewModel: ObservableObject {
                     self.logOutput += "\n[Self-Update] Download failed: \(dlRes.error)\n"
                 }
                 return
+            }
+
+            if let sUrl = shaUrl {
+                let shaFilePath = tmpDir + "/release.sha256"
+                let shaDl = self.downloadReleaseArchive(urlString: sUrl, to: shaFilePath, authToken: shaToken)
+                guard shaDl.ok else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Rejected self-update: failed downloading .sha256 checksum."
+                        self.logOutput += "\n[Self-Update] SHA-256 download failed: \(shaDl.error)\n"
+                    }
+                    return
+                }
+                let rawSha = (try? String(contentsOfFile: shaFilePath, encoding: .utf8)) ?? ""
+                let expectedHex = rawSha
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(whereSeparator: { $0.isWhitespace })
+                    .first
+                    .map { String($0).lowercased() } ?? ""
+                guard expectedHex.count == 64 else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Rejected self-update: invalid .sha256 asset format."
+                        self.logOutput += "\n[Self-Update] Invalid .sha256 checksum contents.\n"
+                    }
+                    return
+                }
+                let actualHex = self.runShell("shasum -a 256 " + self.shellEscape(archivePath) + " | awk '{print $1}'")
+                    .stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard actualHex == expectedHex else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Rejected self-update: SHA-256 checksum mismatch!"
+                        self.logOutput += "\n[Self-Update] SHA-256 MISMATCH! expected=\(expectedHex) actual=\(actualHex)\n"
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.logOutput += "\n[Self-Update] Verified SHA-256 checksum: \(actualHex)\n"
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.logOutput += "\n[Self-Update] Note: Release has no .sha256 file yet; verifying bundle ID, codesign & architectures.\n"
+                }
             }
 
             let extractDir = tmpDir + "/extracted"
@@ -2551,6 +2677,7 @@ final class UpdaterViewModel: ObservableObject {
                 let targetInstallPath = "/Applications/Xguard.app"
                 let directSelf = self.tryDirectUserReplace(newAppPath: stagedApp, targetAppPath: targetInstallPath)
                 if directSelf.ok {
+                    _ = self.runShell("/usr/bin/xattr -dr com.apple.quarantine " + self.shellEscape(targetInstallPath) + " 2>/dev/null || true")
                     let resScript = targetInstallPath + "/Contents/Resources/sequoia-autoupdate.sh"
                     let userScript = self.homePath(".local/bin/sequoia-autoupdate.sh")
                     if fm.fileExists(atPath: resScript) {
@@ -2567,7 +2694,7 @@ final class UpdaterViewModel: ObservableObject {
                     return
                 }
 
-                let cmd = "/usr/sbin/installer -pkg " + self.shellEscape(archivePath) + " -target /"
+                let cmd = "/usr/sbin/installer -pkg " + self.shellEscape(archivePath) + " -target / && /usr/bin/xattr -dr com.apple.quarantine /Applications/Xguard.app 2>/dev/null || true"
                 let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
                 let osa = self.runShell("/usr/bin/osascript -e " + self.shellEscape("do shell script \"\(escaped)\" with administrator privileges"))
                 DispatchQueue.main.async {
@@ -2617,9 +2744,12 @@ final class UpdaterViewModel: ObservableObject {
                 do {
                     try fm.trashItem(at: URL(fileURLWithPath: currentAppPath), resultingItemURL: nil)
                     let cp = self.runShell("ditto " + self.shellEscape(newAppPath) + " " + self.shellEscape(targetInstallPath))
-                    replaceResult = cp.status == 0
-                        ? (true, "Updated Xguard to v\(newVersion).")
-                        : (false, "Copy failed: \(cp.stderr)")
+                    if cp.status == 0 {
+                        _ = self.runShell("/usr/bin/xattr -dr com.apple.quarantine " + self.shellEscape(targetInstallPath) + " 2>/dev/null || true")
+                        replaceResult = (true, "Updated Xguard to v\(newVersion).")
+                    } else {
+                        replaceResult = (false, "Copy failed: \(cp.stderr)")
+                    }
                 } catch {
                     replaceResult = self.replaceAppWithOsascript(name: "Xguard", newAppPath: newAppPath, targetAppPath: targetInstallPath)
                 }
@@ -2639,14 +2769,21 @@ final class UpdaterViewModel: ObservableObject {
 
     func triggerPendingSelfUpdate() {
         guard let ver = pendingReleaseVer, let dlUrl = pendingReleaseUrl else { return }
-        installSelfUpdate(downloadUrl: dlUrl, newVersion: ver, usePrivateAuth: pendingReleaseUseAuth, isPkg: pendingReleaseIsPkg)
+        installSelfUpdate(
+            downloadUrl: dlUrl,
+            newVersion: ver,
+            usePrivateAuth: pendingReleaseUseAuth,
+            isPkg: pendingReleaseIsPkg,
+            shaUrl: pendingReleaseShaUrl,
+            shaUseAuth: pendingReleaseShaUseAuth
+        )
     }
 
     func refreshSystemIndicators() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
 
-            // 1. Native macOS Firewall (socketfilterfw + com.apple.alf)
+            // 1. Native macOS Firewall & Stealth Mode (socketfilterfw + com.apple.alf)
             let fwRes = self.runShell("/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null || true")
             let fwOut = fwRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             let fwLower = fwOut.lowercased()
@@ -2664,6 +2801,22 @@ final class UpdaterViewModel: ObservableObject {
                 fwDetail = "macOS Firewall is OFF — enable in System Settings → Network → Firewall"
             }
 
+            let stRes = self.runShell("/usr/libexec/ApplicationFirewall/socketfilterfw --getstealthmode 2>/dev/null || true")
+            let stOut = stRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stLower = stOut.lowercased()
+            let stAlf = self.runShell("/usr/bin/defaults read /Library/Preferences/com.apple.alf stealthenabled 2>/dev/null || true")
+            let stAlfVal = stAlf.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stPrefOn = stLower.contains("enabled") || stLower.contains("mode is on") || stAlfVal == "1"
+            let stOn = fwOn && stPrefOn
+            let stDetail: String
+            if stOn {
+                stDetail = "Firewall Stealth Mode is ACTIVE (unsolicited pings & port probes dropped)"
+            } else if !fwOn && stPrefOn {
+                stDetail = "Stealth Mode preference ON, but macOS Firewall is OFF (click to open Firewall)"
+            } else {
+                stDetail = "Firewall Stealth Mode is OFF — enable in Firewall → Options… to block pings/probes"
+            }
+
             // 2. Gatekeeper (spctl --status)
             let gkRes = self.runShell("/usr/sbin/spctl --status 2>&1 || true")
             let gkCombined = (gkRes.stdout + " " + gkRes.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2674,18 +2827,27 @@ final class UpdaterViewModel: ObservableObject {
                 : "Gatekeeper is OFF (\(gkCombined.isEmpty ? "assessments disabled" : gkCombined))"
 
             // 3. XProtect + automatic Security Responses & System Data Files
-            let xpBundleInfo = "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"
-            let xpAppInfo = "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/Info.plist"
+            let xpPaths = [
+                "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist",
+                "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/Info.plist",
+                "/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"
+            ]
             let fm = FileManager.default
             var xpVer = ""
-            if let dict = NSDictionary(contentsOfFile: xpBundleInfo) as? [String: Any],
-               let v = dict["CFBundleShortVersionString"] as? String {
-                xpVer = v
-            } else if let dict = NSDictionary(contentsOfFile: xpAppInfo) as? [String: Any],
-                      let v = dict["CFBundleShortVersionString"] as? String {
-                xpVer = v
+            for p in xpPaths where xpVer.isEmpty {
+                if let dict = NSDictionary(contentsOfFile: p) as? [String: Any],
+                   let v = dict["CFBundleShortVersionString"] as? String {
+                    xpVer = v
+                }
             }
-            let xpPresent = !xpVer.isEmpty || fm.fileExists(atPath: "/Library/Apple/System/Library/CoreServices/XProtect.bundle") || fm.fileExists(atPath: "/Library/Apple/System/Library/CoreServices/XProtect.app")
+            if xpVer.isEmpty {
+                let cliVer = self.runShell("/usr/bin/xprotect version 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cliVer.isEmpty { xpVer = cliVer }
+            }
+            let xpPresent = !xpVer.isEmpty
+                || fm.fileExists(atPath: "/Library/Apple/System/Library/CoreServices/XProtect.bundle")
+                || fm.fileExists(atPath: "/Library/Apple/System/Library/CoreServices/XProtect.app")
+                || fm.fileExists(atPath: "/System/Library/CoreServices/XProtect.bundle")
             let cfgData = self.runShell("/usr/bin/defaults read /Library/Preferences/com.apple.SoftwareUpdate ConfigDataInstall 2>/dev/null || echo 1").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             let critData = self.runShell("/usr/bin/defaults read /Library/Preferences/com.apple.SoftwareUpdate CriticalUpdateInstall 2>/dev/null || echo 1").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             let autoSecOn = cfgData != "0" && critData != "0"
@@ -2717,13 +2879,37 @@ final class UpdaterViewModel: ObservableObject {
                 snapOn = (osMajor >= 15)
             }
 
+            // 6. FileVault Disk Encryption (fdesetup status)
+            let fvRes = self.runShell("/usr/bin/fdesetup status 2>&1 || true")
+            let fvOut = fvRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fvLower = fvOut.lowercased()
+            let fvOn = fvLower.contains("filevault is on") || fvLower.contains("encryption in progress")
+            let fvDetail = fvOn
+                ? "FileVault is ON (\(fvOut))"
+                : "FileVault is OFF — disk is not encrypted (click to open FileVault settings)"
+
+            // 7. System Integrity Protection (csrutil status)
+            let sipRes = self.runShell("/usr/bin/csrutil status 2>&1 || true")
+            let sipOut = sipRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sipLower = sipOut.lowercased()
+            let sipOn = sipLower.contains("status: enabled")
+            let sipDetail = sipOn
+                ? "System Integrity Protection (SIP) is ENABLED"
+                : "System Integrity Protection (SIP): \(sipOut.isEmpty ? "disabled or custom" : sipOut)"
+
             DispatchQueue.main.async {
                 self.firewallEnabled = fwOn
                 self.firewallDetail = fwDetail
+                self.stealthEnabled = stOn
+                self.stealthDetail = stDetail
                 self.gatekeeperEnabled = gkOn
                 self.gatekeeperDetail = gkDetail
                 self.xprotectEnabled = xpOn
                 self.xprotectDetail = xpDetail
+                self.fileVaultEnabled = fvOn
+                self.fileVaultDetail = fvDetail
+                self.sipEnabled = sipOn
+                self.sipDetail = sipDetail
                 if !self.isTogglingHiddenFiles {
                     self.showHiddenFinderFiles = hiddenOn
                 }
@@ -3044,6 +3230,179 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
+    func loadBackups() {
+        guard !isLoadingBackups else { return }
+        isLoadingBackups = true
+        backupStatusNote = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let backupDir = self.homePath(".config/sequoiaguard/backups")
+            let fm = FileManager.default
+            var entries: [BackupBundleItem] = []
+
+            if fm.fileExists(atPath: backupDir),
+               let names = try? fm.contentsOfDirectory(atPath: backupDir) {
+                var sizeByName: [String: String] = [:]
+                let duRes = self.runShell("/usr/bin/du -sh " + self.shellEscape(backupDir) + "/* 2>/dev/null || true")
+                for line in duRes.stdout.components(separatedBy: .newlines) {
+                    let parts = line.split(separator: "\t", maxSplits: 1)
+                    if parts.count == 2 {
+                        let sz = String(parts[0]).trimmingCharacters(in: .whitespaces)
+                        let base = URL(fileURLWithPath: String(parts[1])).lastPathComponent
+                        sizeByName[base] = sz
+                    }
+                }
+
+                let df = DateFormatter()
+                df.dateStyle = .medium
+                df.timeStyle = .short
+
+                for entry in names {
+                    guard !entry.hasPrefix(".") else { continue }
+                    let fullPath = backupDir + "/" + entry
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue else { continue }
+                    guard let appRange = entry.range(of: ".app") else { continue }
+                    let bundleName = String(entry[..<appRange.upperBound])
+                    let suffix = String(entry[appRange.upperBound...])
+                    let tsPart = suffix.split(separator: ".").first.flatMap { Double($0) }
+                    let attrs = try? fm.attributesOfItem(atPath: fullPath)
+                    let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                    let ts = (tsPart ?? 0) > 1_000_000_000 ? (tsPart ?? mtime) : mtime
+                    let dateStr = ts > 0 ? df.string(from: Date(timeIntervalSince1970: ts)) : "Unknown date"
+
+                    let info = self.readRawPlistDict(atPath: fullPath + "/Contents/Info.plist")
+                    let displayName = info.flatMap { d in
+                        [self.plistString(d, "CFBundleDisplayName"), self.plistString(d, "CFBundleName")].first(where: { !$0.isEmpty })
+                    } ?? String(bundleName.dropLast(4))
+                    let verShort = info.map { self.plistString($0, "CFBundleShortVersionString") } ?? ""
+                    let verBuild = info.map { self.plistString($0, "CFBundleVersion") } ?? ""
+                    let versionLabel = !verShort.isEmpty ? verShort : (!verBuild.isEmpty ? verBuild : "Unknown")
+
+                    let userTarget = self.homePath("Applications/" + bundleName)
+                    let sysTarget = "/Applications/" + bundleName
+                    let targetRestorePath = fm.fileExists(atPath: userTarget) ? userTarget : sysTarget
+
+                    entries.append(BackupBundleItem(
+                        id: fullPath,
+                        bundleName: bundleName,
+                        appDisplayName: displayName,
+                        versionLabel: versionLabel,
+                        backupPath: fullPath,
+                        targetRestorePath: targetRestorePath,
+                        dateLabel: dateStr,
+                        timestamp: ts,
+                        sizeLabel: sizeByName[entry] ?? "—"
+                    ))
+                }
+            }
+
+            entries.sort { $0.timestamp > $1.timestamp }
+            DispatchQueue.main.async {
+                self.backupItems = entries
+                self.isLoadingBackups = false
+                self.backupStatusNote = entries.isEmpty
+                    ? "No backed-up .app bundles found in ~/.config/sequoiaguard/backups."
+                    : "\(entries.count) backed-up app bundle(s) ready for 1-click rollback or cleanup."
+            }
+        }
+    }
+
+    func restoreBackup(_ backup: BackupBundleItem) {
+        guard !isRestoringBackup else { return }
+        isRestoringBackup = true
+        activeBackupId = backup.id
+        backupStatusNote = "Restoring \(backup.appDisplayName) v\(backup.versionLabel)..."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: backup.backupPath) else {
+                DispatchQueue.main.async {
+                    self.isRestoringBackup = false
+                    self.activeBackupId = nil
+                    self.backupStatusNote = "Backup folder missing on disk."
+                    self.loadBackups()
+                }
+                return
+            }
+
+            let targetPath = backup.targetRestorePath
+            let direct = fm.fileExists(atPath: targetPath)
+                ? self.tryDirectUserReplace(newAppPath: backup.backupPath, targetAppPath: targetPath)
+                : (self.runShell("ditto " + self.shellEscape(backup.backupPath) + " " + self.shellEscape(targetPath)).status == 0 ? (true, nil) : (false, "Admin required"))
+            let finalRes: (ok: Bool, message: String)
+            if direct.ok {
+                _ = self.runShell("/usr/bin/xattr -dr com.apple.quarantine " + self.shellEscape(targetPath) + " 2>/dev/null || true")
+                finalRes = (true, "Restored \(backup.appDisplayName) v\(backup.versionLabel) cleanly.")
+            } else {
+                let osa = self.replaceAppWithOsascript(name: backup.appDisplayName, newAppPath: backup.backupPath, targetAppPath: targetPath)
+                if osa.ok {
+                    _ = self.runShell("/usr/bin/xattr -dr com.apple.quarantine " + self.shellEscape(targetPath) + " 2>/dev/null || true")
+                }
+                finalRes = osa
+            }
+
+            if finalRes.ok {
+                self.refreshLaunchServicesAndTouch(targetPath)
+            }
+
+            DispatchQueue.main.async {
+                self.isRestoringBackup = false
+                self.activeBackupId = nil
+                self.backupStatusNote = finalRes.message
+                self.logOutput += "\n[Rollback] \(finalRes.message)\n"
+                self.loadBackups()
+                if finalRes.ok {
+                    self.scanDependencies(forceRefresh: false)
+                }
+            }
+        }
+    }
+
+    func deleteBackup(_ backup: BackupBundleItem) {
+        guard !isRestoringBackup else { return }
+        isRestoringBackup = true
+        activeBackupId = backup.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var ok = false
+            do {
+                try FileManager.default.removeItem(atPath: backup.backupPath)
+                ok = true
+            } catch {
+                let res = self.replaceAppWithOsascriptTrash(name: backup.bundleName, targetAppPath: backup.backupPath)
+                ok = res.ok
+            }
+            DispatchQueue.main.async {
+                self.isRestoringBackup = false
+                self.activeBackupId = nil
+                self.backupStatusNote = ok ? "Deleted backup \(backup.bundleName)." : "Could not delete backup \(backup.bundleName)."
+                self.loadBackups()
+            }
+        }
+    }
+
+    func deleteAllBackups() {
+        let targets = backupItems
+        guard !isRestoringBackup && !targets.isEmpty else { return }
+        isRestoringBackup = true
+        backupStatusNote = "Cleaning \(targets.count) app backup(s)..."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var deleted = 0
+            for b in targets {
+                if (try? FileManager.default.removeItem(atPath: b.backupPath)) != nil {
+                    deleted += 1
+                }
+            }
+            DispatchQueue.main.async {
+                self.isRestoringBackup = false
+                self.backupStatusNote = "Cleaned \(deleted)/\(targets.count) backup(s)."
+                self.loadBackups()
+            }
+        }
+    }
+
     func checkSelfUpdatesAndSecurity() {
         guard !isCheckingSelfUpdate else { return }
         isCheckingSelfUpdate = true
@@ -3179,6 +3538,8 @@ final class UpdaterViewModel: ObservableObject {
             let gh = self.fetchJSONSync(urlString: "https://api.github.com/repos/\(repo)/releases/latest", headers: ghHeaders, timeout: 15)
             var foundReleaseVer: String? = nil
             var foundReleaseDownloadUrl: String? = nil
+            var foundReleaseShaUrl: String? = nil
+            var foundReleaseShaUseAuth = false
             var foundReleaseIsPkg = false
             var usePrivateAssetAuth = false
             var foundReleasePage: String = "https://github.com/\(repo)/actions"
@@ -3206,12 +3567,25 @@ final class UpdaterViewModel: ObservableObject {
                             foundReleaseDownloadUrl = browserUrl
                         }
                     }
+                    let shaAsset =
+                        assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal.pkg.sha256" })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".pkg.sha256") })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".sha256") })
+                    if let sAsset = shaAsset {
+                        if ghToken != nil, let apiShaUrl = sAsset["url"] as? String {
+                            foundReleaseShaUrl = apiShaUrl
+                            foundReleaseShaUseAuth = true
+                        } else if let browserShaUrl = sAsset["browser_download_url"] as? String {
+                            foundReleaseShaUrl = browserShaUrl
+                        }
+                    }
                 }
+                let shaBadge = foundReleaseShaUrl != nil ? " (SHA-256 pinned)" : ""
                 if DepItemCompare.compare(cleanTag, currentAppVer) > 0 {
                     foundReleaseVer = cleanTag
-                    ghStatusNote = "v\(cleanTag) ready for 1-click update (installed v\(currentAppVer))"
+                    ghStatusNote = "v\(cleanTag) ready for 1-click update\(shaBadge) (installed v\(currentAppVer))"
                 } else {
-                    ghStatusNote = "v\(currentAppVer) is up to date (latest v\(cleanTag))"
+                    ghStatusNote = "v\(currentAppVer) is up to date (latest v\(cleanTag)\(shaBadge))"
                 }
             } else if gh.status == 0 {
                 ghStatusNote = "Network check failed (\(gh.error ?? "no response"))"
@@ -3241,6 +3615,8 @@ final class UpdaterViewModel: ObservableObject {
                 self.selfSignedOk = selfSignedOk
                 self.pendingReleaseVer = foundReleaseVer
                 self.pendingReleaseUrl = foundReleaseDownloadUrl
+                self.pendingReleaseShaUrl = foundReleaseShaUrl
+                self.pendingReleaseShaUseAuth = foundReleaseShaUseAuth
                 self.pendingReleaseIsPkg = foundReleaseIsPkg
                 self.pendingReleaseUseAuth = usePrivateAssetAuth
                 self.pendingReleasePage = foundReleasePage
@@ -3444,6 +3820,195 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
+    private func filterPillButton(_ mode: AppFilterMode) -> some View {
+        let count = vm.countForFilter(mode)
+        let selected = (vm.filterMode == mode)
+        Button {
+            vm.filterMode = mode
+        } label: {
+            Text("\(mode.rawValue) (\(count))")
+                .font(.caption.weight(selected ? .bold : .medium))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .foregroundStyle(selected ? Color.white : (vm.isNightMode ? Color.white.opacity(0.84) : Color.primary.opacity(0.82)))
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(selected ? Color.accentColor : (vm.isNightMode ? Color.white.opacity(0.08) : Color.black.opacity(0.06)))
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var appsSearchFilterBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Search apps, CLI tools, or paths...", text: $vm.searchText)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline)
+                if !vm.searchText.isEmpty {
+                    Button {
+                        vm.searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(cardBg))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(dividerColor, lineWidth: 1))
+            .frame(maxWidth: 280)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(AppFilterMode.allCases) { mode in
+                        filterPillButton(mode)
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(headerBg.opacity(0.65))
+    }
+
+    @ViewBuilder
+    private func appRowIcon(_ item: DepItem) -> some View {
+        if let path = item.appPath {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                .resizable()
+                .frame(width: 28, height: 28)
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(vm.isNightMode ? Color.white.opacity(0.10) : Color.black.opacity(0.07))
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(vm.isNightMode ? Color(red: 0.56, green: 0.82, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78))
+            }
+            .frame(width: 28, height: 28)
+        }
+    }
+
+    @ViewBuilder
+    private func appRowVersionLabel(_ item: DepItem) -> some View {
+        Group {
+            if item.brokenReason != nil {
+                Text("Ghost Leftover")
+                    .foregroundStyle(Color.red)
+            } else if item.isPinned {
+                Text("\(item.installedVersion) · Pinned")
+                    .foregroundStyle(Color.orange)
+            } else if item.isOutdated {
+                let sameCore = DepItemCompare.compare(item.installedVersion, item.latestVersion) == 0
+                let leftLabel = sameCore && item.installedBuild != nil ? "\(item.installedVersion) (\(item.installedBuild!))" : item.installedVersion
+                let rightLabel = sameCore && item.latestBuild != nil ? "\(item.latestVersion) (\(item.latestBuild!))" : item.latestVersion
+                Text("\(leftLabel) -> \(rightLabel)")
+                    .foregroundStyle(vm.isNightMode ? Color(red: 0.52, green: 0.78, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78))
+            } else if item.installedVersion == "Unknown" && item.latestVersion != "Unknown" {
+                Text("Unknown -> \(item.latestVersion)")
+                    .foregroundStyle(Color.secondary)
+            } else {
+                Text(item.manager == "Built-in / Vendor Updater" ? "\(item.installedVersion) · Built-in" : "\(item.installedVersion) · Current")
+                    .foregroundStyle(Color.secondary)
+            }
+        }
+        .font(.system(.caption, design: .monospaced))
+        .lineLimit(1)
+    }
+
+    @ViewBuilder
+    private func appRowView(index: Int, item: DepItem) -> some View {
+        HStack(spacing: 10) {
+            appRowIcon(item)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name)
+                    .font(.headline)
+                Text(rowSubtitle(item))
+                    .font(.caption)
+                    .foregroundStyle(item.brokenReason != nil ? Color.red : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+
+            appRowVersionLabel(item)
+
+            if item.brokenReason != nil {
+                Button("Clean Up") {
+                    vm.trashApp(item)
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                .help("Delete leftover stub \(item.appPath ?? item.name) from hard drive")
+            } else {
+                Button(item.isPinned ? "Unpin" : "Skip") {
+                    vm.togglePin(item)
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+            }
+
+            if item.brokenReason == nil && !vm.hasUnknownVersion(item) {
+                Button(vm.updatingId == item.id ? "Updating..." : "Update") {
+                    vm.updateSingle(item)
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                .disabled(vm.isUpdating || !vm.canAutoUpdate(item))
+                .help(vm.canAutoUpdate(item)
+                    ? "Update \(item.name) directly (0 prompts if writable, or Homebrew CLI upgrade)"
+                    : (item.isPinned ? "Pinned — click Unpin to enable updates" : "No automated update package ready — use Official Website or Open"))
+            }
+
+            Button("Official Website") {
+                vm.openWebsite(item)
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+            .disabled(item.homepageUrl == nil && item.downloadUrl == nil)
+            .help(item.homepageUrl ?? "Open official website")
+
+            Button("Open") {
+                vm.openApp(item)
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+            .disabled(item.appPath == nil || item.brokenReason != nil)
+            .help(item.appPath != nil ? "Open \(item.name) directly" : "CLI package without a .app bundle")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(index % 2 == 0 ? bodyBg : rowEvenBg)
+        .contextMenu {
+            if item.appPath != nil {
+                Button("Reveal in Finder") {
+                    vm.revealInFinder(item)
+                }
+            }
+            if item.appPath != nil || item.manager == "Homebrew Cask" {
+                Button("Move \(item.name) to Trash") {
+                    let confirm = NSAlert()
+                    confirm.alertStyle = .warning
+                    confirm.messageText = "Move \(item.name) to Trash?"
+                    confirm.informativeText = item.appPath != nil
+                        ? "This deletes \(item.appPath!) to Trash (using admin permission if protected) and removes it from Xguard."
+                        : "This removes orphaned Homebrew Cask '\(item.name)' from your hard drive."
+                    confirm.addButton(withTitle: "Move to Trash")
+                    confirm.addButton(withTitle: "Cancel")
+                    if confirm.runModal() == .alertFirstButtonReturn {
+                        vm.trashApp(item)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private var mainAppsFace: some View {
         if vm.isScanning && vm.items.isEmpty {
             VStack(spacing: 10) {
@@ -3466,117 +4031,35 @@ struct DashboardView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(vm.items.enumerated()), id: \.element.id) { index, item in
-                        HStack(spacing: 10) {
-                            if let path = item.appPath {
-                                Image(nsImage: NSWorkspace.shared.icon(forFile: path))
-                                    .resizable()
-                                    .frame(width: 28, height: 28)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.name)
-                                    .font(.headline)
-                                Text(rowSubtitle(item))
-                                    .font(.caption)
-                                    .foregroundStyle(item.brokenReason != nil ? Color.red : Color.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            Spacer()
+            let visibleItems = vm.filteredItems
+            VStack(spacing: 0) {
+                appsSearchFilterBar
+                Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
 
-                            Group {
-                                if item.brokenReason != nil {
-                                    Text("Ghost Leftover")
-                                        .foregroundStyle(.red)
-                                } else if item.isPinned {
-                                    Text("\(item.installedVersion) · Pinned")
-                                        .foregroundStyle(.orange)
-                                } else if item.isOutdated {
-                                    let sameCore = DepItemCompare.compare(item.installedVersion, item.latestVersion) == 0
-                                    let leftLabel = sameCore && item.installedBuild != nil ? "\(item.installedVersion) (\(item.installedBuild!))" : item.installedVersion
-                                    let rightLabel = sameCore && item.latestBuild != nil ? "\(item.latestVersion) (\(item.latestBuild!))" : item.latestVersion
-                                    Text("\(leftLabel) -> \(rightLabel)")
-                                        .foregroundStyle(vm.isNightMode ? Color(red: 0.52, green: 0.78, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78))
-                                } else if item.installedVersion == "Unknown" && item.latestVersion != "Unknown" {
-                                    Text("Unknown -> \(item.latestVersion)")
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text(item.manager == "Built-in / Vendor Updater" ? "\(item.installedVersion) · Built-in" : "\(item.installedVersion) · Current")
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .font(.system(.caption, design: .monospaced))
-                            .lineLimit(1)
-
-                            if item.brokenReason != nil {
-                                Button("Clean Up") {
-                                    vm.trashApp(item)
-                                }
-                                .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-                                .help("Delete leftover stub \(item.appPath ?? item.name) from hard drive")
-                            } else {
-                                Button(item.isPinned ? "Unpin" : "Skip") {
-                                    vm.togglePin(item)
-                                }
-                                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                            }
-
-                            if item.brokenReason == nil && !vm.hasUnknownVersion(item) {
-                                Button(vm.updatingId == item.id ? "Updating..." : "Update") {
-                                    vm.updateSingle(item)
-                                }
-                                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-                                .disabled(vm.isUpdating || !vm.canAutoUpdate(item))
-                                .help(vm.canAutoUpdate(item)
-                                    ? "Update \(item.name) directly (0 prompts if writable, or batched admin prompt)"
-                                    : (item.isPinned ? "Pinned — click Unpin to enable updates" : "No automated update package ready — use Official Website or Open"))
-                            }
-
-                            Button("Official Website") {
-                                vm.openWebsite(item)
-                            }
-                            .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
-                            .disabled(item.homepageUrl == nil && item.downloadUrl == nil)
-                            .help(item.homepageUrl ?? "Open official website")
-
-                            Button("Open") {
-                                vm.openApp(item)
-                            }
-                            .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-                            .disabled(item.appPath == nil || item.brokenReason != nil)
-                            .help(item.appPath != nil ? "Open \(item.name) directly" : "CLI package without a .app bundle")
+                if visibleItems.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 30))
+                            .foregroundStyle(.secondary)
+                        Text("No Matching Apps or CLI Packages")
+                            .font(.headline)
+                        Button("Clear Search & Filters") {
+                            vm.searchText = ""
+                            vm.filterMode = .all
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(index % 2 == 0 ? bodyBg : rowEvenBg)
-                        .contextMenu {
-                            if item.appPath != nil {
-                                Button("Reveal in Finder") {
-                                    vm.revealInFinder(item)
-                                }
-                            }
-                            if item.appPath != nil || item.manager == "Homebrew Cask" {
-                                Button("Move \(item.name) to Trash") {
-                                    let confirm = NSAlert()
-                                    confirm.alertStyle = .warning
-                                    confirm.messageText = "Move \(item.name) to Trash?"
-                                    confirm.informativeText = item.appPath != nil
-                                        ? "This deletes \(item.appPath!) to Trash (using admin permission if protected) and removes it from Xguard."
-                                        : "This removes orphaned Homebrew Cask '\(item.name)' from your hard drive."
-                                    confirm.addButton(withTitle: "Move to Trash")
-                                    confirm.addButton(withTitle: "Cancel")
-                                    if confirm.runModal() == .alertFirstButtonReturn {
-                                        vm.trashApp(item)
-                                    }
-                                }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
+                                appRowView(index: index, item: item)
+                                Rectangle()
+                                    .fill(dividerColor.opacity(0.65))
+                                    .frame(height: 1)
                             }
                         }
-
-                        Rectangle()
-                            .fill(dividerColor.opacity(0.65))
-                            .frame(height: 1)
                     }
                 }
             }
@@ -3591,7 +4074,7 @@ struct DashboardView: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         vm.showCubeFace(.main)
                     } label: {
@@ -3629,6 +4112,14 @@ struct DashboardView: View {
                         (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    Button("Privacy & Security…") {
+                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?General") {
+                            NSWorkspace.shared.open(u)
+                        }
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                    .help("Open Privacy & Security → General to click 'Open Anyway' after ad-hoc updates (no Apple Developer ID needed)")
 
                     Button("App Management…") {
                         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
@@ -3789,6 +4280,13 @@ struct DashboardView: View {
                             (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                        Button("Privacy & Security…") {
+                            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?General") {
+                                NSWorkspace.shared.open(u)
+                            }
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
                     }
                     .padding(.top, 4)
 
@@ -3810,16 +4308,22 @@ struct DashboardView: View {
     private func dualLedPill(label: String, isActive: Bool?) -> some View {
         let greenOn = (isActive == true)
         let redOn = (isActive == false)
+        let litGreen = Color(red: 0.08, green: 0.86, blue: 0.30)
+        let dimGreen = Color(red: 0.08, green: 0.28, blue: 0.12)
+        let litRed = Color(red: 0.98, green: 0.05, blue: 0.05)
+        let dimRed = Color(red: 0.38, green: 0.05, blue: 0.05)
         HStack(spacing: 6) {
             HStack(spacing: 3) {
                 Circle()
-                    .fill(greenOn ? Color.green : Color.green.opacity(0.18))
-                    .frame(width: 8, height: 8)
-                    .shadow(color: greenOn ? Color.green.opacity(0.75) : Color.clear, radius: 3)
+                    .fill(greenOn ? litGreen : dimGreen)
+                    .frame(width: 8.5, height: 8.5)
+                    .overlay(Circle().stroke(Color.black.opacity(0.28), lineWidth: 0.5))
+                    .shadow(color: greenOn ? litGreen.opacity(0.85) : Color.clear, radius: 3.5)
                 Circle()
-                    .fill(redOn ? Color.red : Color.red.opacity(0.18))
-                    .frame(width: 8, height: 8)
-                    .shadow(color: redOn ? Color.red.opacity(0.75) : Color.clear, radius: 3)
+                    .fill(redOn ? litRed : dimRed)
+                    .frame(width: 8.5, height: 8.5)
+                    .overlay(Circle().stroke(Color.black.opacity(0.28), lineWidth: 0.5))
+                    .shadow(color: redOn ? litRed.opacity(0.95) : Color.clear, radius: 4)
             }
             Text(label)
                 .font(.caption.weight(.semibold))
@@ -3844,16 +4348,16 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
-    private func firewallLedButton(isActive: Bool?, detail: String) -> some View {
+    private func securityLedLinkButton(label: String, isActive: Bool?, detail: String, settingsUrl: String) -> some View {
         Button {
-            if let u = URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall") {
+            if let u = URL(string: settingsUrl) {
                 NSWorkspace.shared.open(u)
             }
         } label: {
-            dualLedPill(label: "Firewall", isActive: isActive)
+            dualLedPill(label: label, isActive: isActive)
         }
         .buttonStyle(.plain)
-        .help(detail + " — Click to open Firewall settings")
+        .help(detail + " — Click to open \(label) settings")
     }
 
     private func snapshotMetaLine(_ snap: ApfsSnapshotItem) -> String {
@@ -4015,6 +4519,165 @@ struct DashboardView: View {
         }
     }
 
+    private func confirmRestoreBackup(_ backup: BackupBundleItem) {
+        let confirm = NSAlert()
+        confirm.alertStyle = .informational
+        confirm.messageText = "Restore \(backup.appDisplayName) v\(backup.versionLabel)?"
+        confirm.informativeText = "This rolls back \(backup.targetRestorePath) to the saved backup from \(backup.dateLabel) (zero password prompts if user-owned)."
+        confirm.addButton(withTitle: "Restore Backup")
+        confirm.addButton(withTitle: "Cancel")
+        if confirm.runModal() == .alertFirstButtonReturn {
+            vm.restoreBackup(backup)
+        }
+    }
+
+    private func confirmDeleteBackup(_ backup: BackupBundleItem) {
+        let confirm = NSAlert()
+        confirm.alertStyle = .warning
+        confirm.messageText = "Delete Backup?"
+        confirm.informativeText = "Permanently remove saved backup of \(backup.appDisplayName) v\(backup.versionLabel) (\(backup.sizeLabel))?"
+        confirm.addButton(withTitle: "Delete")
+        confirm.addButton(withTitle: "Cancel")
+        if confirm.runModal() == .alertFirstButtonReturn {
+            vm.deleteBackup(backup)
+        }
+    }
+
+    private func confirmDeleteAllBackups(count: Int) {
+        let confirm = NSAlert()
+        confirm.alertStyle = .warning
+        confirm.messageText = "Delete All \(count) App Backup(s)?"
+        confirm.informativeText = "This clears ~/.config/sequoiaguard/backups and frees reclaimed disk space. Installed apps in /Applications are untouched."
+        confirm.addButton(withTitle: "Clean All")
+        confirm.addButton(withTitle: "Cancel")
+        if confirm.runModal() == .alertFirstButtonReturn {
+            vm.deleteAllBackups()
+        }
+    }
+
+    @ViewBuilder
+    private var backupsHeaderBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                vm.showCubeFace(.main)
+            } label: {
+                Label("Apps", systemImage: "chevron.left")
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("App Rollback Backups")
+                    .font(.headline)
+                Text(vm.backupStatusNote ?? "Restore a previous .app version from ~/.config/sequoiaguard/backups or reclaim space.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+
+            Button {
+                vm.loadBackups()
+            } label: {
+                Label(vm.isLoadingBackups ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+            .disabled(vm.isLoadingBackups || vm.isRestoringBackup)
+
+            Button {
+                confirmDeleteAllBackups(count: vm.backupItems.count)
+            } label: {
+                Label("Clean All (\(vm.backupItems.count))", systemImage: "trash")
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+            .disabled(vm.isLoadingBackups || vm.isRestoringBackup || vm.backupItems.isEmpty)
+        }
+    }
+
+    @ViewBuilder
+    private func backupRowView(_ backup: BackupBundleItem) -> some View {
+        HStack(spacing: 12) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: backup.backupPath))
+                .resizable()
+                .frame(width: 28, height: 28)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(backup.appDisplayName) · v\(backup.versionLabel)")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text("\(backup.bundleName) -> \(backup.targetRestorePath)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+
+            Text("\(backup.dateLabel) · \(backup.sizeLabel)")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+
+            Button(vm.activeBackupId == backup.id ? "Working..." : "Restore") {
+                confirmRestoreBackup(backup)
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+            .disabled(vm.isRestoringBackup)
+
+            Button("Delete") {
+                confirmDeleteBackup(backup)
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+            .disabled(vm.isRestoringBackup)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var backupsCubeFace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                backupsHeaderBar
+
+                if vm.isLoadingBackups && vm.backupItems.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Scanning saved backups in ~/.config/sequoiaguard/backups...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 36)
+                } else if vm.backupItems.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "clock.arrow.2.circlepath")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.secondary)
+                        Text("No App Backups Yet")
+                            .font(.headline)
+                        Text("Whenever Xguard updates a .app bundle, the previous version is automatically archived here for 1-click rollback.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(28)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(vm.backupItems) { backup in
+                            backupRowView(backup)
+                            if backup.id != vm.backupItems.last?.id {
+                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+                            }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                }
+            }
+            .padding(20)
+        }
+    }
+
     @ViewBuilder
     private var dashboardHeroHeader: some View {
         VStack(spacing: 5) {
@@ -4043,16 +4706,34 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var dashboardLedStrip: some View {
-        HStack(spacing: 10) {
-            firewallLedButton(isActive: vm.firewallEnabled, detail: vm.firewallDetail)
+        HStack(spacing: 7) {
+            securityLedLinkButton(
+                label: "Firewall",
+                isActive: vm.firewallEnabled,
+                detail: vm.firewallDetail,
+                settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+            )
+            securityLedLinkButton(
+                label: "Stealth",
+                isActive: vm.stealthEnabled,
+                detail: vm.stealthDetail,
+                settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+            )
+            securityLedLinkButton(
+                label: "FileVault",
+                isActive: vm.fileVaultEnabled,
+                detail: vm.fileVaultDetail,
+                settingsUrl: "x-apple.systempreferences:com.apple.preference.security?FDE"
+            )
             securityLedDisplay(label: "Gatekeeper", isActive: vm.gatekeeperEnabled, detail: vm.gatekeeperDetail)
             securityLedDisplay(label: "XProtect", isActive: vm.xprotectEnabled, detail: vm.xprotectDetail)
+            securityLedDisplay(label: "SIP", isActive: vm.sipEnabled, detail: vm.sipDetail)
         }
     }
 
     @ViewBuilder
     private var dashboardToolbarRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             Toggle(isOn: Binding(
                 get: { vm.showHiddenFinderFiles },
                 set: { vm.setShowHiddenFinderFiles($0) }
@@ -4076,6 +4757,17 @@ struct DashboardView: View {
             .controlSize(.small)
             .disabled(vm.isTogglingEdgeSnap)
             .help("Drag windows to left/right screen edge to snap half-screen (Windows 11 style, macOS 15+)")
+
+            Button {
+                vm.showCubeFace(.backups, toggleIfSame: true)
+            } label: {
+                Label("Backups", systemImage: "clock.arrow.2.circlepath")
+            }
+            .buttonStyle(SoftActionButtonStyle(
+                tone: vm.activeCubeFace == .backups ? .lightBlue : .neutralGrey,
+                isNightMode: vm.isNightMode
+            ))
+            .help("Rotate to App Rollback Backups (~/.config/sequoiaguard/backups)")
 
             Button {
                 vm.showCubeFace(.snapshots, toggleIfSame: true)
@@ -4176,6 +4868,12 @@ struct DashboardView: View {
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .snapshots)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else if vm.activeCubeFace == .backups {
+                        backupsCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .backups)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else if vm.activeCubeFace == .updates {
                         updatesCubeFace
                             .frame(width: geo.size.width, height: geo.size.height)
@@ -4211,7 +4909,7 @@ struct DashboardView: View {
         }
         .background(bodyBg)
         .preferredColorScheme(vm.isNightMode ? .dark : .light)
-        .frame(minWidth: 880, minHeight: 520)
+        .frame(minWidth: 980, minHeight: 560)
         .onAppear {
             vm.loadScheduledLogIfNeeded()
             vm.refreshSystemIndicators()
@@ -4256,7 +4954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let hosting = NSHostingView(rootView: DashboardView(vm: vm))
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 980, height: 610),
+            contentRect: NSRect(x: 0, y: 0, width: 1060, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -4293,6 +4991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let appMenu = NSMenu()
         appMenu.addItem(makeMenuItem("About Xguard", action: #selector(showAbout)))
         appMenu.addItem(makeMenuItem("Check for Xguard Updates & CVEs…", action: #selector(checkSelfUpdates), key: "u"))
+        appMenu.addItem(makeMenuItem("Open Privacy & Security Settings…", action: #selector(openPrivacySecurity)))
         appMenu.addItem(makeMenuItem("Configure Private GitHub Repo & Token…", action: #selector(configureSelfUpdateRepo)))
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(makeMenuItem("Open Dashboard", action: #selector(openDashboard)))
@@ -4310,16 +5009,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildStatusMenu()
     }
 
+    private func renderTrayIcon(hasUpdates: Bool) -> NSImage? {
+        guard let trayPath = Bundle.main.path(forResource: "TrayIcon", ofType: "png"),
+              let baseImg = NSImage(contentsOfFile: trayPath) else {
+            return nil
+        }
+        let targetSize = NSSize(width: 18, height: 18)
+        let composed = NSImage(size: targetSize)
+        composed.lockFocus()
+        baseImg.draw(in: NSRect(origin: .zero, size: targetSize), from: .zero, operation: .sourceOver, fraction: 1.0)
+        if hasUpdates {
+            let dotRect = NSRect(x: 11.5, y: 11.5, width: 6.2, height: 6.2)
+            NSColor(calibratedRed: 0.98, green: 0.05, blue: 0.05, alpha: 1.0).setFill()
+            let dotPath = NSBezierPath(ovalIn: dotRect)
+            dotPath.fill()
+            NSColor.white.withAlphaComponent(0.92).setStroke()
+            dotPath.lineWidth = 0.8
+            dotPath.stroke()
+        }
+        composed.unlockFocus()
+        composed.isTemplate = false
+        return composed
+    }
+
     private func rebuildStatusMenu() {
         guard let item = statusItem else { return }
+        item.length = NSStatusItem.variableLength
         let outdated = vm.items.filter { $0.isOutdated && !$0.isPinned }
         let actionable = vm.items.filter { vm.canAutoUpdate($0) }
 
         if let button = item.button {
-            if let trayPath = Bundle.main.path(forResource: "TrayIcon", ofType: "png"),
-               let trayImg = NSImage(contentsOfFile: trayPath) {
-                trayImg.size = NSSize(width: 18, height: 18)
-                trayImg.isTemplate = false
+            if let trayImg = renderTrayIcon(hasUpdates: !outdated.isEmpty) {
                 button.image = trayImg
                 button.imagePosition = .imageLeading
             } else {
@@ -4327,9 +5047,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ? "arrow.triangle.2.circlepath"
                     : (outdated.isEmpty ? "checkmark.shield" : "arrow.down.circle.fill")
                 button.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Xguard")
+                button.imagePosition = .imageLeading
             }
-            button.title = outdated.isEmpty ? "" : " \(outdated.count)"
-            button.toolTip = "Xguard — \(vm.statusMessage)"
+            if outdated.isEmpty {
+                button.attributedTitle = NSAttributedString(string: "")
+            } else {
+                button.attributedTitle = NSAttributedString(
+                    string: " \(outdated.count)",
+                    attributes: [
+                        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold)
+                    ]
+                )
+            }
+            button.toolTip = outdated.isEmpty
+                ? "Xguard — \(vm.statusMessage)"
+                : "Xguard — \(outdated.count) update(s) ready"
         }
 
         let menu = NSMenu()
@@ -4381,6 +5113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
         menu.addItem(makeMenuItem("Check Xguard Updates & CVEs…", action: #selector(checkSelfUpdates)))
+        menu.addItem(makeMenuItem("Open Privacy & Security…", action: #selector(openPrivacySecurity)))
         menu.addItem(makeMenuItem("Open Dashboard", action: #selector(openDashboard)))
         menu.addItem(makeMenuItem("View Update Log...", action: #selector(openUpdateLog)))
         menu.addItem(makeMenuItem(vm.isNightMode ? "Switch to Day Mode" : "Switch to Night Mode", action: #selector(toggleTheme)))
@@ -4388,6 +5121,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "Quit Xguard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
         item.menu = menu
+    }
+
+    @objc private func openPrivacySecurity() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?General") {
+            NSWorkspace.shared.open(u)
+        }
     }
 
     @objc private func showAbout() {
@@ -5461,6 +6200,7 @@ chmod +x "$USER_HOME/.local/bin/sequoia-autoupdate.sh"
 
 sed "s|/Users/YOUR_USERNAME|$USER_HOME|g" "/Applications/Xguard.app/Contents/Resources/com.sequoia.depguard.plist" > "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
 chown -Rh "$CONSOLE_USER":staff "/Applications/Xguard.app" 2>/dev/null || true
+xattr -dr com.apple.quarantine "/Applications/Xguard.app" >/dev/null 2>&1 || true
 chown -R "$CONSOLE_USER":staff "$USER_HOME/.local/bin/sequoia-autoupdate.sh" "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Xguard.app" >/dev/null 2>&1 || true
 
