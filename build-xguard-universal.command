@@ -29,8 +29,10 @@ import AppKit
 import Combine
 import CryptoKit
 import Foundation
+import Network
 import Security
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DepItem: Identifiable, Hashable {
     let id: String
@@ -463,10 +465,11 @@ enum DepItemCompare {
 
 enum CubeFace: Int, Equatable {
     case main = 0
-    case snapshots = 1
-    case backups = 2
-    case updates = 3
-    case about = 4
+    case backups = 1
+    case snapshots = 2
+    case agents = 3
+    case updates = 4
+    case about = 5
 }
 
 enum AppFilterMode: String, CaseIterable, Identifiable {
@@ -507,6 +510,72 @@ struct BackupBundleItem: Identifiable {
     let dateLabel: String
     let timestamp: TimeInterval
     let sizeLabel: String
+}
+
+struct LaunchAgentEntry: Identifiable {
+    let id: String
+    let label: String
+    let plistPath: String
+    let scope: String
+    let programPath: String?
+    let runAtLoad: Bool
+    let isEnabled: Bool
+    let isOrphaned: Bool
+    let isSelfXguard: Bool
+    let requiresAdmin: Bool
+}
+
+struct AppSecurityXRayReport: Identifiable {
+    let id: String
+    let item: DepItem
+    let bundleId: String
+    let appPath: String
+    let architectures: String
+    let teamId: String
+    let pinnedTeamId: String?
+    let teamPinMismatch: Bool
+    let authority: String
+    let hardenedRuntime: Bool
+    let isSandboxed: Bool
+    let entitlementsSummary: [String]
+    let executableSha256: String
+}
+
+struct DryRunUpdateItem: Identifiable {
+    let id: String
+    let item: DepItem
+    let sourceTarget: String
+    let actionSummary: String
+    let teamPinNote: String
+    let teamMismatch: Bool
+    let expectedSha256: String
+    let estimatedSizeLabel: String
+    let estimatedBytes: Int64
+}
+
+struct DryRunPlanReport: Identifiable {
+    let id = UUID()
+    let createdAtLabel: String
+    let travelModeNote: String?
+    let autoPruneNote: String
+    let totalBytes: Int64
+    let items: [DryRunUpdateItem]
+}
+
+final class AppIconCache {
+    static let shared = AppIconCache()
+    private let cache = NSCache<NSString, NSImage>()
+
+    func icon(forFile path: String) -> NSImage {
+        let key = path as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let img = NSWorkspace.shared.icon(forFile: path)
+        img.size = NSSize(width: 28, height: 28)
+        cache.setObject(img, forKey: key)
+        return img
+    }
 }
 
 final class UpdaterViewModel: ObservableObject {
@@ -568,6 +637,23 @@ final class UpdaterViewModel: ObservableObject {
     @Published var batchUpdateCurrent: Int = 0
     @Published var batchUpdateTotal: Int = 0
     @Published var batchUpdateLabel: String = ""
+    @Published var autoPruneBackups: Bool = (UserDefaults.standard.object(forKey: "XguardAutoPruneBackups") as? Bool) ?? true
+    @Published var pauseOnBatteryOrHotspot: Bool = (UserDefaults.standard.object(forKey: "XguardPauseBatteryHotspot") as? Bool) ?? true
+    @Published var quietHoursEnabled: Bool = UserDefaults.standard.bool(forKey: "XguardQuietHoursEnabled")
+    @Published var quietStartHour: Int = (UserDefaults.standard.object(forKey: "XguardQuietStartHour") as? Int) ?? 22
+    @Published var quietEndHour: Int = (UserDefaults.standard.object(forKey: "XguardQuietEndHour") as? Int) ?? 7
+    @Published var isOnBatteryPower: Bool = false
+    @Published var isHotspotOrConstrained: Bool = false
+    @Published var launchAgents: [LaunchAgentEntry] = []
+    @Published var isLoadingAgents: Bool = false
+    @Published var activeAgentId: String? = nil
+    @Published var agentsStatusNote: String? = nil
+    @Published var showOrphanedAgentsOnly: Bool = false
+    @Published var xRayReport: AppSecurityXRayReport? = nil
+    @Published var isInspectingXRay: Bool = false
+    @Published var dryRunPlan: DryRunPlanReport? = nil
+    @Published var isPreparingDryRun: Bool = false
+    @Published var profileStatusNote: String? = nil
 
     private let includeHomebrew = false
     private let includeMas = true
@@ -576,11 +662,18 @@ final class UpdaterViewModel: ObservableObject {
     private let compactHeaderStorageKey = "XguardCompactHeader"
     private let sortOutdatedFirstStorageKey = "XguardSortOutdatedFirst"
     private let appMgmtPromptDoneKey = "XguardAppManagementPromptDone"
+    private let pinnedTeamsStorageKey = "XguardPinnedTeamIDs"
+    private let autoPruneBackupsStorageKey = "XguardAutoPruneBackups"
+    private let pauseBatteryHotspotStorageKey = "XguardPauseBatteryHotspot"
+    private let quietHoursEnabledStorageKey = "XguardQuietHoursEnabled"
+    private let quietStartHourStorageKey = "XguardQuietStartHour"
+    private let quietEndHourStorageKey = "XguardQuietEndHour"
     private let lsRegisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
     private var dirWatcherSources: [DispatchSourceFileSystemObject] = []
     private var autoScanDebounceWorkItem: DispatchWorkItem?
     private var periodicScanTimer: Timer?
+    private var pathMonitor: NWPathMonitor?
     private var autoWatchStarted = false
     private var pendingAutoRescan = false
     private var hasCheckedAppMgmtOnboarding = false
@@ -592,6 +685,7 @@ final class UpdaterViewModel: ObservableObject {
         dirWatcherSources.removeAll()
         periodicScanTimer?.invalidate()
         autoScanDebounceWorkItem?.cancel()
+        pathMonitor?.cancel()
     }
 
     func clearAllCaches() {
@@ -604,6 +698,16 @@ final class UpdaterViewModel: ObservableObject {
     func startAutoScanWatchers() {
         guard !autoWatchStarted else { return }
         autoWatchStarted = true
+
+        saveTravelPolicyEnv()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            DispatchQueue.main.async {
+                self?.isHotspotOrConstrained = path.isExpensive || path.isConstrained
+            }
+        }
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        pathMonitor = monitor
 
         let watchedDirs = [
             "/Applications",
@@ -702,16 +806,80 @@ final class UpdaterViewModel: ObservableObject {
         showAppManagementPrompt = false
     }
 
+    func toggleAutoPruneBackups() {
+        autoPruneBackups.toggle()
+        UserDefaults.standard.set(autoPruneBackups, forKey: autoPruneBackupsStorageKey)
+        if autoPruneBackups {
+            loadBackups()
+        }
+    }
+
+    func setPauseOnBatteryOrHotspot(_ enabled: Bool) {
+        pauseOnBatteryOrHotspot = enabled
+        UserDefaults.standard.set(enabled, forKey: pauseBatteryHotspotStorageKey)
+        saveTravelPolicyEnv()
+    }
+
+    func setQuietHoursEnabled(_ enabled: Bool) {
+        quietHoursEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: quietHoursEnabledStorageKey)
+        saveTravelPolicyEnv()
+    }
+
+    func isWithinQuietHours(date: Date = Date()) -> Bool {
+        guard quietHoursEnabled else { return false }
+        let hr = Calendar.current.component(.hour, from: date)
+        if quietStartHour > quietEndHour {
+            return hr >= quietStartHour || hr < quietEndHour
+        } else if quietStartHour < quietEndHour {
+            return hr >= quietStartHour && hr < quietEndHour
+        }
+        return false
+    }
+
+    var travelModePauseReason: String? {
+        if pauseOnBatteryOrHotspot && isOnBatteryPower {
+            return "Battery Power (Travel Mode)"
+        }
+        if pauseOnBatteryOrHotspot && isHotspotOrConstrained {
+            return "Hotspot / Low-Data Network (Travel Mode)"
+        }
+        if isWithinQuietHours() {
+            return "Quiet Hours (\(quietStartHour):00–\(quietEndHour):00)"
+        }
+        return nil
+    }
+
+    private func saveTravelPolicyEnv() {
+        let dir = homePath(".config/sequoiaguard")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let content = [
+            "PAUSE_BATTERY_HOTSPOT=\(pauseOnBatteryOrHotspot ? "1" : "0")",
+            "QUIET_HOURS_ENABLED=\(quietHoursEnabled ? "1" : "0")",
+            "QUIET_START_HOUR=\(quietStartHour)",
+            "QUIET_END_HOUR=\(quietEndHour)"
+        ].joined(separator: "\n") + "\n"
+        try? content.write(toFile: dir + "/travel-policy.env", atomically: true, encoding: .utf8)
+    }
+
     func showCubeFace(_ target: CubeFace, toggleIfSame: Bool = false) {
         let resolved: CubeFace = (toggleIfSame && activeCubeFace == target) ? .main : target
-        guard activeCubeFace != resolved else {
-            if resolved == .updates && selfUpdateRows.isEmpty && !isCheckingSelfUpdate {
-                checkSelfUpdatesAndSecurity()
-            } else if resolved == .snapshots && !isLoadingSnapshots {
-                loadApfsSnapshots()
-            } else if resolved == .backups && !isLoadingBackups {
-                loadBackups()
+        let triggerFaceLoad: (CubeFace) -> Void = { [weak self] face in
+            guard let self = self else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                if face == .updates && self.selfUpdateRows.isEmpty && !self.isCheckingSelfUpdate {
+                    self.checkSelfUpdatesAndSecurity()
+                } else if face == .snapshots && !self.isLoadingSnapshots {
+                    self.loadApfsSnapshots()
+                } else if face == .backups && !self.isLoadingBackups {
+                    self.loadBackups()
+                } else if face == .agents && !self.isLoadingAgents {
+                    self.loadLaunchAgents()
+                }
             }
+        }
+        guard activeCubeFace != resolved else {
+            triggerFaceLoad(resolved)
             return
         }
         let nextForward: Bool
@@ -723,19 +891,10 @@ final class UpdaterViewModel: ObservableObject {
             nextForward = resolved.rawValue > activeCubeFace.rawValue
         }
         cubeForward = nextForward
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            withAnimation(.easeInOut(duration: 0.36)) {
-                self.activeCubeFace = resolved
-            }
-            if resolved == .updates && self.selfUpdateRows.isEmpty && !self.isCheckingSelfUpdate {
-                self.checkSelfUpdatesAndSecurity()
-            } else if resolved == .snapshots && !self.isLoadingSnapshots {
-                self.loadApfsSnapshots()
-            } else if resolved == .backups && !self.isLoadingBackups {
-                self.loadBackups()
-            }
+        withAnimation(.easeOut(duration: 0.24)) {
+            self.activeCubeFace = resolved
         }
+        triggerFaceLoad(resolved)
     }
 
     private func itemSortPriority(_ item: DepItem) -> Int {
@@ -853,6 +1012,31 @@ final class UpdaterViewModel: ObservableObject {
             }
         }
         return ""
+    }
+
+    private func loadPinnedTeamIds() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: pinnedTeamsStorageKey) as? [String: String] ?? [:]
+    }
+
+    func pinnedTeamId(for bundleId: String) -> String? {
+        guard !bundleId.isEmpty else { return nil }
+        let val = loadPinnedTeamIds()[bundleId]
+        guard let t = val, !t.isEmpty, t != "not set" else { return nil }
+        return t
+    }
+
+    private func savePinnedTeamId(_ teamId: String, for bundleId: String, overwrite: Bool = false) {
+        guard !bundleId.isEmpty, !teamId.isEmpty, teamId != "not set" else { return }
+        var map = loadPinnedTeamIds()
+        if map[bundleId] == nil || (overwrite && map[bundleId] != teamId) {
+            map[bundleId] = teamId
+            UserDefaults.standard.set(map, forKey: pinnedTeamsStorageKey)
+        }
+    }
+
+    func trustNewTeamId(_ teamId: String, for bundleId: String) {
+        savePinnedTeamId(teamId, for: bundleId, overwrite: true)
+        statusMessage = "Updated pinned Apple Team ID for \(bundleId) to \(teamId)."
     }
 
     private let defaultPinnedApps: Set<String> = []
@@ -2127,6 +2311,7 @@ final class UpdaterViewModel: ObservableObject {
             let cpRes = runShell("ditto " + shellEscape(newAppPath) + " " + shellEscape(targetAppPath))
             if cpRes.status == 0 {
                 refreshLaunchServicesAndTouch(targetAppPath)
+                if autoPruneBackups { pruneOldBackups(maxPerApp: 2) }
                 return (true, nil)
             }
             try? fm.moveItem(atPath: backupPath, toPath: targetAppPath)
@@ -2150,6 +2335,7 @@ final class UpdaterViewModel: ObservableObject {
         let osa = runShell("/usr/bin/osascript -e " + shellEscape("do shell script \"\(escapedForAppleScript)\" with administrator privileges"))
         if osa.status == 0 && FileManager.default.fileExists(atPath: targetAppPath) {
             refreshLaunchServicesAndTouch(targetAppPath)
+            if autoPruneBackups { pruneOldBackups(maxPerApp: 2) }
             return (true, "Updated \(name) cleanly.")
         }
         return (false, "Admin authorization cancelled or failed for \(name).")
@@ -2194,15 +2380,23 @@ final class UpdaterViewModel: ObservableObject {
             refreshLaunchServicesAndTouch(entry.targetAppPath)
             succeeded.insert(entry.item.id)
         }
+        if autoPruneBackups { pruneOldBackups(maxPerApp: 2) }
         let names = batch.map { $0.item.name }.joined(separator: ", ")
         return (succeeded, "Updated \(succeeded.count)/\(batch.count) protected app(s) with 1 admin prompt (\(names)).")
     }
 
     private func stageSparkleUpdate(item: DepItem, downloadUrl: String, targetAppPath: String) -> (staged: StagedAppUpdate?, error: String?) {
         let name = item.name
+        let bundleId = (readRawPlistDict(atPath: targetAppPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String) ?? ""
         let oldTeam = teamIdentifier(at: targetAppPath)
         guard !oldTeam.isEmpty else {
             return (nil, "Skipped \(name): could not read Apple Team ID signature.")
+        }
+        if !bundleId.isEmpty, let pinned = pinnedTeamId(for: bundleId), pinned != oldTeam {
+            return (nil, "Security Block (\(name)): installed Team ID '\(oldTeam)' does not match pinned Team ID '\(pinned)'.")
+        }
+        if !bundleId.isEmpty && oldTeam != "not set" {
+            savePinnedTeamId(oldTeam, for: bundleId)
         }
         guard let url = URL(string: downloadUrl), url.scheme == "https" else {
             return (nil, "Invalid download URL for \(name).")
@@ -2306,20 +2500,37 @@ final class UpdaterViewModel: ObservableObject {
             return (nil, "Rejected \(name): code signature verification failed.")
         }
         let newTeam = teamIdentifier(at: stagedAppPath)
-        guard newTeam == oldTeam else {
-            return (nil, "Rejected \(name): Apple Team ID mismatch (\(newTeam) != \(oldTeam)).")
+        let stagedBundleId = (readRawPlistDict(atPath: stagedAppPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String) ?? ""
+        let expectedTeam = (!stagedBundleId.isEmpty ? pinnedTeamId(for: stagedBundleId) : nil) ?? oldTeam
+        guard newTeam == expectedTeam && (expectedTeam == "not set" || newTeam != "not set") else {
+            return (nil, "SECURITY BLOCK (\(name)): Apple Team ID mismatch (expected \(expectedTeam), got \(newTeam)).")
+        }
+        if !stagedBundleId.isEmpty && newTeam != "not set" && !newTeam.isEmpty {
+            savePinnedTeamId(newTeam, for: stagedBundleId)
         }
 
         keepTmpDir = true
         return (StagedAppUpdate(item: item, tmpDir: tmpDir, newAppPath: stagedAppPath, targetAppPath: targetAppPath), nil)
     }
 
-    func updateAll() {
+    func updateAll(bypassTravelMode: Bool = false) {
         guard !isUpdating else { return }
         let targets = items.filter { canAutoUpdate($0) }
         guard !targets.isEmpty else {
             statusMessage = "No eligible updates ready."
             return
+        }
+        if !bypassTravelMode, let pauseReason = travelModePauseReason {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Updates Paused: \(pauseReason)"
+            alert.informativeText = "Travel Mode or Quiet Hours is active to protect battery/data or avoid interruptions. Do you want to update \(targets.count) app(s) anyway?"
+            alert.addButton(withTitle: "Update Anyway")
+            alert.addButton(withTitle: "Keep Paused")
+            if alert.runModal() != .alertFirstButtonReturn {
+                statusMessage = "Deferred \(targets.count) update(s) — \(pauseReason)."
+                return
+            }
         }
 
         isUpdating = true
@@ -2981,6 +3192,9 @@ final class UpdaterViewModel: ObservableObject {
                 ? "System Integrity Protection (SIP) is ENABLED"
                 : "System Integrity Protection (SIP): \(sipOut.isEmpty ? "disabled or custom" : sipOut)"
 
+            let battOut = self.runShell("/usr/bin/pmset -g batt 2>/dev/null || true").stdout
+            let onBatt = battOut.contains("Battery Power")
+
             DispatchQueue.main.async {
                 self.firewallEnabled = fwOn
                 self.firewallDetail = fwDetail
@@ -2994,6 +3208,7 @@ final class UpdaterViewModel: ObservableObject {
                 self.fileVaultDetail = fvDetail
                 self.sipEnabled = sipOn
                 self.sipDetail = sipDetail
+                self.isOnBatteryPower = onBatt
                 if !self.isTogglingHiddenFiles {
                     self.showHiddenFinderFiles = hiddenOn
                 }
@@ -3382,14 +3597,67 @@ final class UpdaterViewModel: ObservableObject {
             }
 
             entries.sort { $0.timestamp > $1.timestamp }
+            var finalEntries = entries
+            var autoPruned = 0
+            if self.autoPruneBackups {
+                var countByBundle: [String: Int] = [:]
+                var kept: [BackupBundleItem] = []
+                for entry in entries {
+                    let cur = countByBundle[entry.bundleName, default: 0]
+                    if cur < 2 {
+                        countByBundle[entry.bundleName] = cur + 1
+                        kept.append(entry)
+                    } else if (try? fm.removeItem(atPath: entry.backupPath)) != nil {
+                        autoPruned += 1
+                    } else {
+                        kept.append(entry)
+                    }
+                }
+                finalEntries = kept
+            }
+
             DispatchQueue.main.async {
-                self.backupItems = entries
+                self.backupItems = finalEntries
                 self.isLoadingBackups = false
-                self.backupStatusNote = entries.isEmpty
+                let pruneTag = self.autoPruneBackups ? " · Auto-keeping newest 2 per app" : ""
+                let prunedNote = autoPruned > 0 ? " (pruned \(autoPruned) older)" : ""
+                self.backupStatusNote = finalEntries.isEmpty
                     ? "No backed-up .app bundles found in ~/.config/sequoiaguard/backups."
-                    : "\(entries.count) backed-up app bundle(s) ready for 1-click rollback or cleanup."
+                    : "\(finalEntries.count) backed-up app bundle(s)\(prunedNote)\(pruneTag)."
             }
         }
+    }
+
+    @discardableResult
+    private func pruneOldBackups(maxPerApp: Int = 2) -> Int {
+        let backupDir = homePath(".config/sequoiaguard/backups")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: backupDir),
+              let names = try? fm.contentsOfDirectory(atPath: backupDir) else { return 0 }
+        var grouped: [String: [(path: String, ts: TimeInterval)]] = [:]
+        for entry in names where !entry.hasPrefix(".") {
+            let fullPath = backupDir + "/" + entry
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: fullPath, isDirectory: &isDir), isDir.boolValue,
+                  let appRange = entry.range(of: ".app") else { continue }
+            let bundleName = String(entry[..<appRange.upperBound])
+            let suffix = String(entry[appRange.upperBound...])
+            let tsPart = suffix.split(separator: ".").first.flatMap { Double($0) }
+            let attrs = try? fm.attributesOfItem(atPath: fullPath)
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let ts = (tsPart ?? 0) > 1_000_000_000 ? (tsPart ?? mtime) : mtime
+            grouped[bundleName, default: []].append((fullPath, ts))
+        }
+        var removed = 0
+        for (_, list) in grouped {
+            let sorted = list.sorted { $0.ts > $1.ts }
+            for old in sorted.dropFirst(maxPerApp) {
+                if (try? fm.removeItem(atPath: old.path)) != nil {
+                    removed += 1
+                }
+            }
+        }
+        return removed
     }
 
     func restoreBackup(_ backup: BackupBundleItem) {
@@ -3488,6 +3756,635 @@ final class UpdaterViewModel: ObservableObject {
                 self.loadBackups()
             }
         }
+    }
+
+    // MARK: - LaunchAgents & Login Helpers Inspector
+    func loadLaunchAgents() {
+        guard !isLoadingAgents else { return }
+        isLoadingAgents = true
+        agentsStatusNote = nil
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            let dirs: [(path: String, scope: String, needsAdmin: Bool)] = [
+                (self.homePath("Library/LaunchAgents"), "User Agent", false),
+                ("/Library/LaunchAgents", "Global Agent", true),
+                ("/Library/LaunchDaemons", "System Daemon", true)
+            ]
+            let listRes = self.runShell("/bin/launchctl list 2>/dev/null || true")
+            var activeLabels: Set<String> = []
+            for line in listRes.stdout.components(separatedBy: .newlines) {
+                let cols = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                if let last = cols.last { activeLabels.insert(String(last)) }
+            }
+            let disabledGuiOut = self.runShell("/bin/launchctl print-disabled gui/\(getuid()) 2>/dev/null || true").stdout
+            let disabledSysOut = self.runShell("/bin/launchctl print-disabled system 2>/dev/null || true").stdout
+
+            var entries: [LaunchAgentEntry] = []
+            for dir in dirs {
+                guard fm.fileExists(atPath: dir.path),
+                      let files = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
+                for f in files where f.hasSuffix(".plist") {
+                    let fullPath = dir.path + "/" + f
+                    guard let dict = self.readRawPlistDict(atPath: fullPath) else { continue }
+                    let label = (dict["Label"] as? String) ?? String(f.dropLast(6))
+                    if label.hasPrefix("com.apple.") { continue }
+
+                    var progPath = dict["Program"] as? String
+                    if (progPath == nil || progPath!.isEmpty), let args = dict["ProgramArguments"] as? [String], let first = args.first {
+                        progPath = first
+                    }
+                    let runAtLoad = (dict["RunAtLoad"] as? Bool) ?? false
+                    let plistDisabled = (dict["Disabled"] as? Bool) ?? false
+                    let disabledSource = dir.needsAdmin ? disabledSysOut : disabledGuiOut
+                    let printDisabled = disabledSource.contains("\"\(label)\" => disabled") || disabledSource.contains("\"\(label)\" => true")
+                    let isEnabled = activeLabels.contains(label) || (!plistDisabled && !printDisabled)
+
+                    var orphaned = false
+                    if let p = progPath, !p.isEmpty {
+                        if !fm.fileExists(atPath: p) {
+                            orphaned = true
+                        } else if let appIdx = p.range(of: ".app/") {
+                            let appBundle = String(p[..<appIdx.upperBound]).dropLast()
+                            if !fm.fileExists(atPath: String(appBundle)) {
+                                orphaned = true
+                            }
+                        }
+                    }
+
+                    entries.append(LaunchAgentEntry(
+                        id: fullPath,
+                        label: label,
+                        plistPath: fullPath,
+                        scope: dir.scope,
+                        programPath: progPath,
+                        runAtLoad: runAtLoad,
+                        isEnabled: isEnabled,
+                        isOrphaned: orphaned,
+                        isSelfXguard: label == "com.sequoia.depguard",
+                        requiresAdmin: dir.needsAdmin
+                    ))
+                }
+            }
+
+            entries.sort { a, b in
+                if a.isOrphaned != b.isOrphaned { return a.isOrphaned && !b.isOrphaned }
+                if a.isSelfXguard != b.isSelfXguard { return a.isSelfXguard && !b.isSelfXguard }
+                return a.label.lowercased() < b.label.lowercased()
+            }
+            let orphanCount = entries.filter { $0.isOrphaned }.count
+            DispatchQueue.main.async {
+                self.launchAgents = entries
+                self.isLoadingAgents = false
+                self.agentsStatusNote = entries.isEmpty
+                    ? "No third-party LaunchAgents or LaunchDaemons found."
+                    : "\(entries.count) third-party background item(s)\(orphanCount > 0 ? " · \(orphanCount) orphaned" : " · 0 orphaned")."
+            }
+        }
+    }
+
+    func toggleLaunchAgent(_ agent: LaunchAgentEntry) {
+        guard activeAgentId == nil else { return }
+        activeAgentId = agent.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let uid = getuid()
+            let cmd: String
+            if agent.requiresAdmin {
+                let raw = agent.isEnabled
+                    ? "/bin/launchctl disable system/" + self.shellEscape(agent.label) + " ; /bin/launchctl bootout system " + self.shellEscape(agent.plistPath) + " 2>/dev/null || /bin/launchctl unload -w " + self.shellEscape(agent.plistPath)
+                    : "/bin/launchctl enable system/" + self.shellEscape(agent.label) + " ; /bin/launchctl bootstrap system " + self.shellEscape(agent.plistPath) + " 2>/dev/null || /bin/launchctl load -w " + self.shellEscape(agent.plistPath)
+                let escaped = raw.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                cmd = "/usr/bin/osascript -e " + self.shellEscape("do shell script \"\(escaped)\" with administrator privileges")
+            } else {
+                cmd = agent.isEnabled
+                    ? "/bin/launchctl disable gui/\(uid)/" + self.shellEscape(agent.label) + " ; /bin/launchctl bootout gui/\(uid) " + self.shellEscape(agent.plistPath) + " 2>/dev/null || true"
+                    : "/bin/launchctl enable gui/\(uid)/" + self.shellEscape(agent.label) + " ; /bin/launchctl bootstrap gui/\(uid) " + self.shellEscape(agent.plistPath) + " 2>/dev/null || true"
+            }
+            let res = self.runShell(cmd)
+            DispatchQueue.main.async {
+                self.activeAgentId = nil
+                self.agentsStatusNote = res.status == 0
+                    ? "\(agent.isEnabled ? "Paused" : "Enabled") \(agent.label)."
+                    : "Could not change \(agent.label) (admin cancelled or protected)."
+                self.loadLaunchAgents()
+            }
+        }
+    }
+
+    func deleteLaunchAgent(_ agent: LaunchAgentEntry) {
+        guard activeAgentId == nil, !agent.isSelfXguard else { return }
+        activeAgentId = agent.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let uid = getuid()
+            var ok = false
+            if agent.requiresAdmin {
+                let raw = "/bin/launchctl bootout system " + self.shellEscape(agent.plistPath) + " 2>/dev/null || true ; rm -f " + self.shellEscape(agent.plistPath)
+                let escaped = raw.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                ok = self.runShell("/usr/bin/osascript -e " + self.shellEscape("do shell script \"\(escaped)\" with administrator privileges")).status == 0
+            } else {
+                _ = self.runShell("/bin/launchctl bootout gui/\(uid) " + self.shellEscape(agent.plistPath) + " 2>/dev/null || true")
+                ok = (try? FileManager.default.removeItem(atPath: agent.plistPath)) != nil
+            }
+            DispatchQueue.main.async {
+                self.activeAgentId = nil
+                self.agentsStatusNote = ok ? "Removed orphaned plist \(agent.label)." : "Could not remove \(agent.plistPath)."
+                self.loadLaunchAgents()
+            }
+        }
+    }
+
+    // MARK: - App Security X-Ray & Audit Export
+    func inspectAppSecurityXRay(_ item: DepItem) {
+        guard let appPath = item.appPath, !isInspectingXRay else { return }
+        isInspectingXRay = true
+        statusMessage = "Running Security X-Ray on \(item.name)..."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let info = self.readRawPlistDict(atPath: appPath + "/Contents/Info.plist")
+            let bundleId = (info?["CFBundleIdentifier"] as? String) ?? item.name.lowercased()
+            let execName = (info?["CFBundleExecutable"] as? String) ?? ""
+            let execPath = !execName.isEmpty ? (appPath + "/Contents/MacOS/" + execName) : ""
+
+            let csRes = self.runShell("codesign -dv --verbose=4 " + self.shellEscape(appPath))
+            let csText = csRes.stderr + "\n" + csRes.stdout
+            var teamId = "Not Set (Ad-hoc)"
+            var authorities: [String] = []
+            var hardenedRuntime = false
+            for line in csText.components(separatedBy: .newlines) {
+                if line.hasPrefix("TeamIdentifier=") {
+                    let val = line.replacingOccurrences(of: "TeamIdentifier=", with: "").trimmingCharacters(in: .whitespaces)
+                    if !val.isEmpty { teamId = val }
+                } else if line.hasPrefix("Authority=") {
+                    authorities.append(line.replacingOccurrences(of: "Authority=", with: "").trimmingCharacters(in: .whitespaces))
+                } else if line.hasPrefix("CodeDirectory ") && line.lowercased().contains("runtime") {
+                    hardenedRuntime = true
+                }
+            }
+            let authorityStr = authorities.first ?? (teamId == "Not Set (Ad-hoc)" ? "Ad-hoc / Local Signature" : "Apple / Third-Party Certificate")
+            let existingPinned = self.pinnedTeamId(for: bundleId)
+            if existingPinned == nil && !bundleId.isEmpty && teamId != "Not Set (Ad-hoc)" && teamId != "not set" {
+                self.savePinnedTeamId(teamId, for: bundleId)
+            }
+            let pinned = existingPinned ?? self.pinnedTeamId(for: bundleId)
+            let mismatch = (existingPinned != nil && teamId != "Not Set (Ad-hoc)" && teamId != "not set" && existingPinned != teamId)
+
+            let entRes = self.runShell("codesign --display --entitlements :- " + self.shellEscape(appPath) + " 2>/dev/null || true")
+            let entXml = entRes.stdout
+            let isSandboxed = entXml.contains("com.apple.security.app-sandbox")
+            let entChecks: [(key: String, label: String)] = [
+                ("com.apple.security.app-sandbox", "App Sandbox"),
+                ("com.apple.security.device.camera", "Camera Access"),
+                ("com.apple.security.device.audio-input", "Microphone Access"),
+                ("com.apple.security.automation.apple-events", "AppleEvents Automation"),
+                ("com.apple.security.files.user-selected.read-write", "User-Selected Files R/W"),
+                ("com.apple.security.cs.allow-jit", "Allow JIT Memory"),
+                ("com.apple.security.cs.allow-unsigned-executable-memory", "Unsigned Exec Memory"),
+                ("com.apple.security.cs.disable-library-validation", "Disable Library Validation"),
+                ("com.apple.security.network.client", "Outbound Network"),
+                ("com.apple.security.network.server", "Inbound Network Server")
+            ]
+            var detectedEnts: [String] = []
+            for entry in entChecks where entXml.contains(entry.key) {
+                detectedEnts.append(entry.label)
+            }
+            if detectedEnts.isEmpty {
+                detectedEnts.append("No special entitlements declared")
+            }
+
+            let archList = !execPath.isEmpty ? self.detectBinaryArchs(executablePath: execPath) : []
+            let archStr = archList.isEmpty ? (item.archLabel ?? "Bundle / Script") : archList.joined(separator: " + ")
+            let shaStr: String
+            if !execPath.isEmpty && FileManager.default.fileExists(atPath: execPath) {
+                let s = self.runShell("shasum -a 256 " + self.shellEscape(execPath) + " | awk '{print $1}'")
+                    .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                shaStr = s.isEmpty ? "Unavailable" : s
+            } else {
+                shaStr = "Unavailable"
+            }
+
+            let report = AppSecurityXRayReport(
+                id: item.id + ":" + appPath,
+                item: item,
+                bundleId: bundleId,
+                appPath: appPath,
+                architectures: archStr,
+                teamId: teamId,
+                pinnedTeamId: pinned,
+                teamPinMismatch: mismatch,
+                authority: authorityStr,
+                hardenedRuntime: hardenedRuntime,
+                isSandboxed: isSandboxed,
+                entitlementsSummary: detectedEnts,
+                executableSha256: shaStr
+            )
+            DispatchQueue.main.async {
+                self.isInspectingXRay = false
+                self.xRayReport = report
+                self.statusMessage = "Security X-Ray ready for \(item.name)."
+            }
+        }
+    }
+
+    private func csvEscape(_ s: String) -> String {
+        "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    func exportSecurityAudit(asCSV: Bool) {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        let dateTag = df.string(from: Date())
+        let isoNow = ISO8601DateFormatter().string(from: Date())
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "Xguard-Security-Audit-\(dateTag).\(asCSV ? "csv" : "json")"
+        panel.title = "Export Xguard Security & Patch Audit"
+        guard panel.runModal() == .OK, let destUrl = panel.url else { return }
+
+        if asCSV {
+            var rows: [String] = ["Section,Name,Status,VersionOrDetail,TargetOrMetadata"]
+            rows.append(["Posture", "macOS Firewall", firewallEnabled == true ? "ON" : "OFF", firewallDetail, ""].map(csvEscape).joined(separator: ","))
+            rows.append(["Posture", "Stealth Mode", stealthEnabled == true ? "ON" : "OFF", stealthDetail, ""].map(csvEscape).joined(separator: ","))
+            rows.append(["Posture", "FileVault", fileVaultEnabled == true ? "ON" : "OFF", fileVaultDetail, ""].map(csvEscape).joined(separator: ","))
+            rows.append(["Posture", "Gatekeeper", gatekeeperEnabled == true ? "ON" : "OFF", gatekeeperDetail, ""].map(csvEscape).joined(separator: ","))
+            rows.append(["Posture", "XProtect", xprotectEnabled == true ? "ON" : "OFF", xprotectDetail, ""].map(csvEscape).joined(separator: ","))
+            rows.append(["Posture", "SIP", sipEnabled == true ? "ON" : "OFF", sipDetail, ""].map(csvEscape).joined(separator: ","))
+            for row in selfUpdateRows {
+                rows.append(["Audit", row.label, row.isWarning ? "WARNING" : "OK", row.detail, isoNow].map(csvEscape).joined(separator: ","))
+            }
+            for item in items {
+                let st = item.brokenReason != nil ? "GHOST" : (item.isPinned ? "PINNED" : (item.isOutdated ? "OUTDATED" : "CURRENT"))
+                let ver = "\(item.installedVersion) -> \(item.latestVersion)"
+                let meta = [item.manager, item.archLabel ?? "", item.appPath ?? ""].filter { !$0.isEmpty }.joined(separator: " | ")
+                rows.append(["Application", item.name, st, ver, meta].map(csvEscape).joined(separator: ","))
+            }
+            let csvText = rows.joined(separator: "\n")
+            do {
+                try csvText.write(to: destUrl, atomically: true, encoding: .utf8)
+                statusMessage = "Exported CSV audit to \(destUrl.lastPathComponent)."
+            } catch {
+                statusMessage = "CSV export failed: \(error.localizedDescription)"
+            }
+        } else {
+            let payload: [String: Any] = [
+                "generatedAt": isoNow,
+                "xguardVersion": appVer,
+                "osVersion": currentOSVersion,
+                "hostName": Host.current().localizedName ?? "Mac",
+                "systemPosture": [
+                    "firewallEnabled": firewallEnabled as Any,
+                    "stealthEnabled": stealthEnabled as Any,
+                    "fileVaultEnabled": fileVaultEnabled as Any,
+                    "gatekeeperEnabled": gatekeeperEnabled as Any,
+                    "xprotectEnabled": xprotectEnabled as Any,
+                    "sipEnabled": sipEnabled as Any,
+                    "travelModePauseBatteryHotspot": pauseOnBatteryOrHotspot,
+                    "quietHoursEnabled": quietHoursEnabled
+                ],
+                "pinnedTeamIds": loadPinnedTeamIds(),
+                "auditChecks": selfUpdateRows.map { [
+                    "label": $0.label,
+                    "detail": $0.detail,
+                    "isWarning": $0.isWarning
+                ] },
+                "applications": items.map { [
+                    "name": $0.name,
+                    "manager": $0.manager,
+                    "installedVersion": $0.installedVersion,
+                    "latestVersion": $0.latestVersion,
+                    "isOutdated": $0.isOutdated,
+                    "isPinned": $0.isPinned,
+                    "arch": $0.archLabel ?? "",
+                    "path": $0.appPath ?? ""
+                ] }
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+                do {
+                    try data.write(to: destUrl)
+                    statusMessage = "Exported JSON audit to \(destUrl.lastPathComponent)."
+                } catch {
+                    statusMessage = "JSON export failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    // MARK: - Dry-Run Preview (Stable Releases Only) & Golden Setup Profile
+    private func fetchHeadContentLength(urlString: String) -> Int64 {
+        guard let url = URL(string: urlString), url.scheme == "https" else { return 0 }
+        let sem = DispatchSemaphore(value: 0)
+        var size: Int64 = 0
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 2.5
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2.5
+        cfg.timeoutIntervalForResource = 3.0
+        let session = URLSession(configuration: cfg)
+        session.dataTask(with: req) { _, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.expectedContentLength > 0 {
+                size = http.expectedContentLength
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.8)
+        session.invalidateAndCancel()
+        return size
+    }
+
+    func previewDryRunUpdates() {
+        guard !isPreparingDryRun && !isUpdating else { return }
+        let targets = items.filter { canAutoUpdate($0) }
+        guard !targets.isEmpty else {
+            statusMessage = "No eligible stable updates ready to preview."
+            return
+        }
+        isPreparingDryRun = true
+        statusMessage = "Preparing Dry-Run preview for \(targets.count) stable update(s)..."
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            let fmt = ByteCountFormatter()
+            fmt.allowedUnits = [.useMB, .useGB, .useKB]
+            fmt.countStyle = .file
+
+            var planned: [DryRunUpdateItem] = []
+            var totalBytes: Int64 = 0
+
+            for item in targets {
+                var sourceTarget = ""
+                var actionSummary = ""
+                var teamPinNote = "CLI / Store Signed"
+                var teamMismatch = false
+                var bytes: Int64 = 0
+                var sizeLabel = "CLI / Store"
+
+                if (item.manager == "Sparkle Appcast" || item.manager == "Vendor Website"),
+                   let dl = item.downloadUrl, let path = item.appPath {
+                    sourceTarget = dl
+                    bytes = self.fetchHeadContentLength(urlString: dl)
+                    if bytes > 0 {
+                        totalBytes += bytes
+                        sizeLabel = fmt.string(fromByteCount: bytes)
+                    } else {
+                        sizeLabel = "Size unknown"
+                    }
+                    let writable = fm.isWritableFile(atPath: path)
+                    actionSummary = writable
+                        ? "Download HTTPS · Backup old app · Atomic swap (0 prompts)"
+                        : "Download HTTPS · Backup old app · Batch install (1x Admin prompt)"
+
+                    let info = self.readRawPlistDict(atPath: path + "/Contents/Info.plist")
+                    let bundleId = (info?["CFBundleIdentifier"] as? String) ?? ""
+                    let diskTeam = self.teamIdentifier(at: path)
+                    let pinned = !bundleId.isEmpty ? self.pinnedTeamId(for: bundleId) : nil
+                    if let p = pinned {
+                        if !diskTeam.isEmpty && diskTeam != "not set" && diskTeam != p {
+                            teamMismatch = true
+                            teamPinNote = "PIN MISMATCH (Pinned \(p) != Disk \(diskTeam))"
+                        } else {
+                            teamPinNote = "Team ID Pinned: \(p) ✓"
+                        }
+                    } else if !diskTeam.isEmpty && diskTeam != "not set" {
+                        teamPinNote = "Will verify & pin Team ID \(diskTeam)"
+                    } else {
+                        teamPinNote = "Ad-hoc / Apple codesign verify on download"
+                    }
+                } else if item.manager == "Mac App Store", let masId = item.masId {
+                    sourceTarget = "mas upgrade \(masId)"
+                    actionSummary = "Mac App Store signed binary update"
+                    teamPinNote = "Mac App Store notarized"
+                } else if item.manager == "Homebrew Cask" {
+                    sourceTarget = "brew upgrade --cask " + self.shellEscape(item.name)
+                    actionSummary = "Homebrew Cask formula upgrade"
+                    teamPinNote = "Homebrew SHA-256 + Caskroom verification"
+                } else {
+                    sourceTarget = "brew upgrade " + self.shellEscape(item.name)
+                    actionSummary = "Homebrew CLI bottle/formula upgrade"
+                    teamPinNote = "Homebrew SHA-256 verification"
+                }
+
+                let shaLabel = (item.expectedSha256?.isEmpty == false)
+                    ? item.expectedSha256!
+                    : "Verified after staging via Apple codesign + Team ID check"
+
+                planned.append(DryRunUpdateItem(
+                    id: item.id,
+                    item: item,
+                    sourceTarget: sourceTarget,
+                    actionSummary: actionSummary,
+                    teamPinNote: teamPinNote,
+                    teamMismatch: teamMismatch,
+                    expectedSha256: shaLabel,
+                    estimatedSizeLabel: sizeLabel,
+                    estimatedBytes: bytes
+                ))
+            }
+
+            let df = DateFormatter()
+            df.dateFormat = "HH:mm:ss"
+            let report = DryRunPlanReport(
+                createdAtLabel: df.string(from: Date()),
+                travelModeNote: self.travelModePauseReason,
+                autoPruneNote: self.autoPruneBackups
+                    ? "Auto-Keep 2 backups per app enabled"
+                    : "All previous backups retained until manually cleaned",
+                totalBytes: totalBytes,
+                items: planned
+            )
+
+            DispatchQueue.main.async {
+                self.isPreparingDryRun = false
+                self.dryRunPlan = report
+                self.statusMessage = "Dry-Run ready: \(planned.count) stable update(s) previewed (0 bytes downloaded)."
+            }
+        }
+    }
+
+    func copyDryRunPlanToClipboard(_ plan: DryRunPlanReport) {
+        let fmt = ByteCountFormatter()
+        fmt.allowedUnits = [.useMB, .useGB, .useKB]
+        fmt.countStyle = .file
+        var lines: [String] = [
+            "Xguard Dry-Run Update Plan (Stable Releases Only) — \(plan.createdAtLabel)",
+            "Retention: \(plan.autoPruneNote)"
+        ]
+        if let tm = plan.travelModeNote {
+            lines.append("Travel Mode / Quiet Hours: PAUSED (\(tm))")
+        }
+        if plan.totalBytes > 0 {
+            lines.append("Known HTTPS Download Total: ~\(fmt.string(fromByteCount: plan.totalBytes))")
+        }
+        lines.append("")
+        for entry in plan.items {
+            lines.append("• \(entry.item.name) (\(entry.item.installedVersion) -> \(entry.item.latestVersion)) [\(entry.estimatedSizeLabel)]")
+            lines.append("  Action: \(entry.actionSummary)")
+            lines.append("  Source: \(entry.sourceTarget)")
+            lines.append("  Security: \(entry.teamPinNote) | SHA-256: \(entry.expectedSha256)")
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        statusMessage = "Copied Dry-Run plan for \(plan.items.count) update(s) to clipboard."
+    }
+
+    func exportGoldenProfile() {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        let dateTag = df.string(from: Date())
+        let isoNow = ISO8601DateFormatter().string(from: Date())
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "Xguard-Golden-Profile-\(dateTag).json"
+        panel.title = "Export Xguard Golden Setup Profile (~2 KB)"
+        guard panel.runModal() == .OK, let destUrl = panel.url else { return }
+
+        let payload: [String: Any] = [
+            "schema": "xguard.golden-profile.v1",
+            "exportedAt": isoNow,
+            "xguardVersion": appVer,
+            "osVersion": currentOSVersion,
+            "settings": [
+                "nightMode": isNightMode,
+                "compactHeader": isCompactHeader,
+                "sortOutdatedFirst": sortOutdatedFirst,
+                "autoPruneBackups": autoPruneBackups,
+                "pauseOnBatteryOrHotspot": pauseOnBatteryOrHotspot,
+                "quietHoursEnabled": quietHoursEnabled,
+                "quietStartHour": quietStartHour,
+                "quietEndHour": quietEndHour,
+                "selfUpdateRepo": currentSelfUpdateRepo()
+            ],
+            "pinnedApps": Array(loadPinnedSet()).sorted(),
+            "pinnedTeamIds": loadPinnedTeamIds(),
+            "managedInventory": items.map { [
+                "name": $0.name,
+                "manager": $0.manager,
+                "masId": $0.masId ?? "",
+                "path": $0.appPath ?? ""
+            ] }
+        ]
+
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else {
+            profileStatusNote = "Failed to encode Golden Setup Profile JSON."
+            return
+        }
+        do {
+            try data.write(to: destUrl)
+            let kbStr = String(format: "%.1f KB", Double(data.count) / 1024.0)
+            profileStatusNote = "Exported \(destUrl.lastPathComponent) (\(kbStr)) with \(loadPinnedSet().count) pinned app(s) & \(loadPinnedTeamIds().count) Team ID pin(s)."
+            statusMessage = "Exported Golden Setup Profile (\(kbStr))."
+        } catch {
+            profileStatusNote = "Profile export failed: \(error.localizedDescription)"
+            statusMessage = "Profile export failed."
+        }
+    }
+
+    func importGoldenProfile() {
+        let panel = NSOpenPanel()
+        panel.title = "Import & Restore Xguard Golden Setup Profile"
+        panel.prompt = "Restore Profile"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let srcUrl = panel.url else { return }
+
+        guard let data = try? Data(contentsOf: srcUrl),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (root["schema"] as? String) == "xguard.golden-profile.v1" || root["settings"] != nil else {
+            let errAlert = NSAlert()
+            errAlert.alertStyle = .warning
+            errAlert.messageText = "Invalid Golden Setup Profile"
+            errAlert.informativeText = "Please choose a valid Xguard-Golden-Profile-*.json file exported from Xguard."
+            errAlert.runModal()
+            return
+        }
+
+        let settings = root["settings"] as? [String: Any] ?? [:]
+        let importedPins = (root["pinnedApps"] as? [String]) ?? []
+        let importedTeams = (root["pinnedTeamIds"] as? [String: String]) ?? [:]
+        let invCount = (root["managedInventory"] as? [[String: Any]])?.count ?? 0
+
+        let confirm = NSAlert()
+        confirm.alertStyle = .informational
+        confirm.messageText = "Restore Golden Setup Profile?"
+        confirm.informativeText = "Restores settings from \(srcUrl.lastPathComponent):\n• Pinned Apps: \(importedPins.count)\n• Verified Apple Team ID Pins: \(importedTeams.count)\n• Travel Mode, Quiet Hours, Auto-Keep 2 & UI preferences\n• Catalog reference count: \(invCount) item(s)\n\nYour currently installed apps are untouched."
+        confirm.addButton(withTitle: "Restore Settings")
+        confirm.addButton(withTitle: "Cancel")
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        if let night = settings["nightMode"] as? Bool, night != isNightMode {
+            toggleNightMode()
+        }
+        if let compact = settings["compactHeader"] as? Bool, compact != isCompactHeader {
+            toggleCompactHeader()
+        }
+        if let outdatedFirst = settings["sortOutdatedFirst"] as? Bool, outdatedFirst != sortOutdatedFirst {
+            toggleSortOutdatedFirst()
+        }
+        if let prune = settings["autoPruneBackups"] as? Bool {
+            autoPruneBackups = prune
+            UserDefaults.standard.set(prune, forKey: autoPruneBackupsStorageKey)
+        }
+        if let qStart = settings["quietStartHour"] as? Int, qStart >= 0 && qStart <= 23 {
+            quietStartHour = qStart
+            UserDefaults.standard.set(qStart, forKey: quietStartHourStorageKey)
+        }
+        if let qEnd = settings["quietEndHour"] as? Int, qEnd >= 0 && qEnd <= 23 {
+            quietEndHour = qEnd
+            UserDefaults.standard.set(qEnd, forKey: quietEndHourStorageKey)
+        }
+        if let pBatt = settings["pauseOnBatteryOrHotspot"] as? Bool {
+            setPauseOnBatteryOrHotspot(pBatt)
+        }
+        if let qEnabled = settings["quietHoursEnabled"] as? Bool {
+            setQuietHoursEnabled(qEnabled)
+        }
+        if let repo = settings["selfUpdateRepo"] as? String, !repo.isEmpty {
+            setSelfUpdateRepo(repo)
+        }
+
+        let normalizedPins = Set(importedPins.map { $0.lowercased() }.filter { !$0.isEmpty })
+        UserDefaults.standard.set(Array(normalizedPins), forKey: pinnedStorageKey)
+        items = items.map { entry in
+            let nowPinned = normalizedPins.contains(entry.name.lowercased())
+            guard nowPinned != entry.isPinned else { return entry }
+            return DepItem(
+                id: entry.id,
+                name: entry.name,
+                manager: entry.manager,
+                installedVersion: entry.installedVersion,
+                installedBuild: entry.installedBuild,
+                latestVersion: entry.latestVersion,
+                latestBuild: entry.latestBuild,
+                isOutdated: entry.isOutdated,
+                isPinned: nowPinned,
+                appPath: entry.appPath,
+                feedUrl: entry.feedUrl,
+                downloadUrl: entry.downloadUrl,
+                homepageUrl: entry.homepageUrl,
+                expectedSha256: entry.expectedSha256,
+                masId: entry.masId,
+                brokenReason: entry.brokenReason,
+                archLabel: entry.archLabel
+            )
+        }
+
+        var mergedTeams = loadPinnedTeamIds()
+        for (bundleId, teamId) in importedTeams where !bundleId.isEmpty && !teamId.isEmpty && teamId != "not set" {
+            if mergedTeams[bundleId] == nil {
+                mergedTeams[bundleId] = teamId
+            }
+        }
+        UserDefaults.standard.set(mergedTeams, forKey: pinnedTeamsStorageKey)
+
+        profileStatusNote = "Restored Golden Setup Profile (\(normalizedPins.count) pinned app(s), \(importedTeams.count) Team ID pin(s) merged)."
+        statusMessage = "Restored Golden Setup Profile from \(srcUrl.lastPathComponent)."
     }
 
     func checkSelfUpdatesAndSecurity() {
@@ -3822,7 +4719,6 @@ struct CubeFaceModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .compositingGroup()
             .rotation3DEffect(
                 .degrees(angle),
                 axis: (x: 0, y: 1, z: 0),
@@ -4006,6 +4902,303 @@ struct AppManagementSetupSheet: View {
         }
         .padding(20)
         .frame(minWidth: 380, idealWidth: 480, maxWidth: 520)
+        .background(sheetBg)
+    }
+}
+
+struct AppSecurityXRaySheet: View {
+    @ObservedObject var vm: UpdaterViewModel
+    let report: AppSecurityXRayReport
+    @State private var copiedSha = false
+
+    private var sheetBg: Color {
+        vm.isNightMode ? Color(red: 0.13, green: 0.14, blue: 0.17) : Color(red: 0.96, green: 0.97, blue: 0.98)
+    }
+
+    private var cardBg: Color {
+        vm.isNightMode ? Color(red: 0.18, green: 0.19, blue: 0.23) : Color.white
+    }
+
+    private var strokeColor: Color {
+        vm.isNightMode ? Color.white.opacity(0.12) : Color.black.opacity(0.10)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    Image(nsImage: AppIconCache.shared.icon(forFile: report.appPath))
+                        .resizable()
+                        .frame(width: 40, height: 40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(report.item.name) — Security X-Ray")
+                            .font(.headline)
+                        Text("\(report.bundleId) · v\(report.item.installedVersion)")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Close") {
+                        vm.xRayReport = nil
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                }
+
+                if report.teamPinMismatch, let expected = report.pinnedTeamId {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Team ID Mismatch Detected")
+                                .font(.caption.weight(.bold))
+                            Text("Pinned: \(expected) · Found on disk: \(report.teamId). Updates stay blocked until verified.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Trust New ID") {
+                            vm.trustNewTeamId(report.teamId, for: report.bundleId)
+                            vm.xRayReport = nil
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.orange.opacity(0.12)))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+                }
+
+                VStack(spacing: 0) {
+                    xRayRow("Developer Team ID", value: report.teamPinMismatch ? "\(report.teamId) (Expected \(report.pinnedTeamId ?? ""))" : (report.pinnedTeamId != nil ? "\(report.teamId) (Pinned ✓)" : report.teamId), isWarn: report.teamPinMismatch || report.teamId == "Not Set (Ad-hoc)")
+                    Divider()
+                    xRayRow("Signing Authority", value: report.authority, isWarn: report.teamId == "Not Set (Ad-hoc)")
+                    Divider()
+                    xRayRow("Hardened Runtime", value: report.hardenedRuntime ? "Enabled (Protected)" : "Not Enabled", isWarn: !report.hardenedRuntime)
+                    Divider()
+                    xRayRow("App Sandbox", value: report.isSandboxed ? "Enabled" : "Unsandboxed", isWarn: false)
+                    Divider()
+                    xRayRow("Architectures", value: report.architectures, isWarn: false)
+                }
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(strokeColor, lineWidth: 1))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Entitlements & Capabilities")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    CenteredWrapLayout(spacing: 6, lineSpacing: 6) {
+                        ForEach(report.entitlementsSummary, id: \.self) { cap in
+                            Text(cap)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(vm.isNightMode ? Color.white.opacity(0.08) : Color.black.opacity(0.06)))
+                        }
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(strokeColor, lineWidth: 1))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Executable SHA-256 Digest")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(copiedSha ? "Copied!" : "Copy SHA-256") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(report.executableSha256, forType: .string)
+                            copiedSha = true
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                    }
+                    Text(report.executableSha256)
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(strokeColor, lineWidth: 1))
+            }
+            .padding(20)
+        }
+        .frame(minWidth: 420, idealWidth: 520, maxWidth: 580, minHeight: 360, idealHeight: 440)
+        .background(sheetBg)
+    }
+
+    @ViewBuilder
+    private func xRayRow(_ label: String, value: String, isWarn: Bool) -> some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(isWarn ? Color.orange : Color.green)
+                .frame(width: 7.5, height: 7.5)
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .frame(width: 145, alignment: .leading)
+            Text(value)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+}
+
+struct DryRunPreviewSheet: View {
+    @ObservedObject var vm: UpdaterViewModel
+    let plan: DryRunPlanReport
+
+    private var sheetBg: Color {
+        vm.isNightMode ? Color(red: 0.13, green: 0.14, blue: 0.17) : Color(red: 0.96, green: 0.97, blue: 0.98)
+    }
+
+    private var cardBg: Color {
+        vm.isNightMode ? Color(red: 0.18, green: 0.19, blue: 0.23) : Color.white
+    }
+
+    private var strokeColor: Color {
+        vm.isNightMode ? Color.white.opacity(0.12) : Color.black.opacity(0.10)
+    }
+
+    private var totalSizeSummary: String {
+        guard plan.totalBytes > 0 else { return "Stable Releases Only" }
+        let fmt = ByteCountFormatter()
+        fmt.allowedUnits = [.useMB, .useGB, .useKB]
+        fmt.countStyle = .file
+        return "~\(fmt.string(fromByteCount: plan.totalBytes)) · Stable Releases Only"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Image(systemName: "checklist")
+                        .font(.title2)
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Update Dry-Run Preview (\(plan.items.count) Ready)")
+                            .font(.headline)
+                        Text("\(totalSizeSummary) · Zero bytes downloaded yet")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Close") {
+                        vm.dryRunPlan = nil
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: plan.travelModeNote != nil ? "pause.circle.fill" : "checkmark.shield.fill")
+                        .foregroundStyle(plan.travelModeNote != nil ? .orange : .green)
+                    Text(plan.travelModeNote != nil
+                        ? "Travel Mode Active (\(plan.travelModeNote!)) · \(plan.autoPruneNote)"
+                        : "Pre-flight Clear · \(plan.autoPruneNote)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(16)
+
+            Divider()
+
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach(plan.items) { entry in
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 10) {
+                                if let path = entry.item.appPath {
+                                    Image(nsImage: AppIconCache.shared.icon(forFile: path))
+                                        .resizable()
+                                        .frame(width: 28, height: 28)
+                                } else {
+                                    Image(systemName: "terminal.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 28, height: 28)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.item.name)
+                                        .font(.subheadline.weight(.semibold))
+                                    Text("\(entry.item.manager) · \(entry.item.installedVersion) -> \(entry.item.latestVersion)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(entry.estimatedSizeLabel)
+                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(vm.isNightMode ? Color.white.opacity(0.08) : Color.black.opacity(0.05)))
+                            }
+
+                            Text(entry.actionSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            Text(entry.sourceTarget)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                                .padding(7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(vm.isNightMode ? Color.black.opacity(0.25) : Color.black.opacity(0.04)))
+
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(entry.teamMismatch ? Color.red : Color.green)
+                                    .frame(width: 7, height: 7)
+                                Text(entry.teamPinNote)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(entry.teamMismatch ? .red : .secondary)
+                                Text("·")
+                                    .foregroundStyle(.secondary)
+                                Text(entry.expectedSha256)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(strokeColor, lineWidth: 1))
+                    }
+                }
+                .padding(16)
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button("Copy Plan") {
+                    vm.copyDryRunPlanToClipboard(plan)
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                Spacer()
+
+                Button("Cancel") {
+                    vm.dryRunPlan = nil
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                Button("Proceed & Update All (\(plan.items.count))") {
+                    vm.dryRunPlan = nil
+                    vm.updateAll()
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                .disabled(vm.isUpdating)
+            }
+            .padding(16)
+        }
+        .frame(minWidth: 500, idealWidth: 640, maxWidth: 740, minHeight: 400, idealHeight: 520)
         .background(sheetBg)
     }
 }
@@ -4225,9 +5418,15 @@ struct DashboardView: View {
     @ViewBuilder
     private func appRowIcon(_ item: DepItem) -> some View {
         if let path = item.appPath {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
-                .resizable()
-                .frame(width: 28, height: 28)
+            Button {
+                vm.inspectAppSecurityXRay(item)
+            } label: {
+                Image(nsImage: AppIconCache.shared.icon(forFile: path))
+                    .resizable()
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .help("Click to open Security X-Ray (Team ID, Entitlements & SHA-256) for \(item.name)")
         } else {
             ZStack {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -4270,6 +5469,16 @@ struct DashboardView: View {
     @ViewBuilder
     private func appRowActionButtons(_ item: DepItem, compact: Bool) -> some View {
         HStack(spacing: compact ? 6 : 8) {
+            if item.appPath != nil && item.brokenReason == nil {
+                Button {
+                    vm.inspectAppSecurityXRay(item)
+                } label: {
+                    Image(systemName: "viewfinder")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .help("Security X-Ray: inspect Team ID, Hardened Runtime, Entitlements & SHA-256")
+            }
+
             if item.brokenReason != nil {
                 Button("Clean Up") {
                     vm.trashApp(item)
@@ -4356,6 +5565,11 @@ struct DashboardView: View {
         .padding(.vertical, 8)
         .background(index % 2 == 0 ? bodyBg : rowEvenBg)
         .contextMenu {
+            if item.appPath != nil && item.brokenReason == nil {
+                Button("Inspect Security X-Ray…") {
+                    vm.inspectAppSecurityXRay(item)
+                }
+            }
             if item.appPath != nil {
                 Button("Reveal in Finder") {
                     vm.revealInFinder(item)
@@ -4505,7 +5719,108 @@ struct DashboardView: View {
                         if let u = URL(string: ghPage) { NSWorkspace.shared.open(u) }
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+
+                    Button {
+                        vm.exportSecurityAudit(asCSV: false)
+                    } label: {
+                        Label("Export JSON", systemImage: "doc.badge.arrow.up")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .help("Save timestamped security & patch compliance audit as JSON")
+
+                    Button {
+                        vm.exportSecurityAudit(asCSV: true)
+                    } label: {
+                        Label("Export CSV", systemImage: "tablecells")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .help("Save security & patch compliance audit as CSV spreadsheet")
                 }
+
+                CenteredWrapLayout(spacing: 12, lineSpacing: 8) {
+                    Toggle(isOn: Binding(
+                        get: { vm.pauseOnBatteryOrHotspot },
+                        set: { vm.setPauseOnBatteryOrHotspot($0) }
+                    )) {
+                        Text("Pause on Battery / Hotspot")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("Travel Mode: pause scheduled & batch updates on MacBook battery or iPhone hotspot")
+
+                    Toggle(isOn: Binding(
+                        get: { vm.quietHoursEnabled },
+                        set: { vm.setQuietHoursEnabled($0) }
+                    )) {
+                        Text("Quiet Hours (\(vm.quietStartHour):00–\(vm.quietEndHour):00)")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("Defer automatic background updates overnight during quiet hours")
+
+                    if let pauseReason = vm.travelModePauseReason {
+                        Text("Active: \(pauseReason)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.orange)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Golden Setup Profile (~2 KB JSON)")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Unlike Time Machine (which backs up gigabytes of full apps), this saves only your tiny Xguard config recipe — zero app binaries stored.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            vm.exportGoldenProfile()
+                        } label: {
+                            Label("Export Profile…", systemImage: "arrow.up.doc")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                        .help("Save pinned apps, Team ID security pins, Travel Mode & cleanup preferences to a ~2 KB JSON file")
+
+                        Button {
+                            vm.importGoldenProfile()
+                        } label: {
+                            Label("Import & Restore…", systemImage: "arrow.down.doc")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                        .help("Restore your saved Golden Setup Profile JSON onto this Mac")
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("How to restore your profile settings in Xguard:")
+                            .font(.caption.weight(.bold))
+                        Text("1. Save your Xguard-Golden-Profile-*.json safely (iCloud Drive, USB, or email) via Export Profile….")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("2. On a fresh macOS install or after reinstalling Xguard, open Updates → click Import & Restore… and select that JSON file.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("3. Confirm to immediately restore your Pinned Apps, verified Apple Team ID pins, Travel Mode, Quiet Hours & Backup retention without touching installed apps.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let note = vm.profileStatusNote {
+                        Text(note)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
 
                 if vm.isCheckingSelfUpdate && vm.selfUpdateRows.isEmpty {
                     HStack(spacing: 10) {
@@ -4571,6 +5886,15 @@ struct DashboardView: View {
                             .font(.subheadline)
                         Spacer()
                         if !readyApps.isEmpty {
+                            Button {
+                                vm.previewDryRunUpdates()
+                            } label: {
+                                Label(vm.isPreparingDryRun ? "Previewing..." : "Dry-Run", systemImage: "checklist")
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                            .disabled(vm.isPreparingDryRun || vm.isUpdating)
+                            .help("Preview exact stable download URLs, sizes, commands, and Team ID pins before downloading")
+
                             Button("Update All (\(readyApps.count))") {
                                 vm.showCubeFace(.main)
                                 vm.updateAll()
@@ -4955,6 +6279,14 @@ struct DashboardView: View {
             }
 
             Button {
+                vm.toggleAutoPruneBackups()
+            } label: {
+                Label(vm.autoPruneBackups ? "Auto-Keep 2: ON" : "Auto-Keep 2: OFF", systemImage: "tray.2")
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: vm.autoPruneBackups ? .lightGreen : .neutralGrey, isNightMode: vm.isNightMode))
+            .help("Automatically keep only the newest 2 backups per app to save SSD space")
+
+            Button {
                 vm.loadBackups()
             } label: {
                 Label(vm.isLoadingBackups ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
@@ -4975,7 +6307,7 @@ struct DashboardView: View {
     @ViewBuilder
     private func backupRowView(_ backup: BackupBundleItem) -> some View {
         HStack(spacing: 12) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: backup.backupPath))
+            Image(nsImage: AppIconCache.shared.icon(forFile: backup.backupPath))
                 .resizable()
                 .frame(width: 28, height: 28)
 
@@ -5046,6 +6378,155 @@ struct DashboardView: View {
                         ForEach(vm.backupItems) { backup in
                             backupRowView(backup)
                             if backup.id != vm.backupItems.last?.id {
+                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+                            }
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private func confirmDeleteLaunchAgent(_ agent: LaunchAgentEntry) {
+        let confirm = NSAlert()
+        confirm.alertStyle = .warning
+        confirm.messageText = "Remove Background Plist?"
+        confirm.informativeText = "Boot out and remove \(agent.plistPath)?\(agent.isOrphaned ? " Its target executable is missing on disk (orphaned helper)." : "")"
+        confirm.addButton(withTitle: "Remove Plist")
+        confirm.addButton(withTitle: "Cancel")
+        if confirm.runModal() == .alertFirstButtonReturn {
+            vm.deleteLaunchAgent(agent)
+        }
+    }
+
+    @ViewBuilder
+    private var agentsHeaderBar: some View {
+        CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
+            Button {
+                vm.showCubeFace(.main)
+            } label: {
+                Label("Apps", systemImage: "chevron.left")
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Login Items & LaunchAgents")
+                    .font(.headline)
+                Text(vm.agentsStatusNote ?? "Audit third-party LaunchAgents & LaunchDaemons and clean orphaned helpers.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Button {
+                vm.loadLaunchAgents()
+            } label: {
+                Label(vm.isLoadingAgents ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+            .disabled(vm.isLoadingAgents || vm.activeAgentId != nil)
+        }
+    }
+
+    @ViewBuilder
+    private func agentRowView(_ agent: LaunchAgentEntry) -> some View {
+        HStack(spacing: 12) {
+            Circle()
+                .fill(agent.isOrphaned ? Color.orange : (agent.isEnabled ? Color.green : Color.secondary.opacity(0.45)))
+                .frame(width: 9, height: 9)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(agent.label)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if agent.isOrphaned {
+                        Text("ORPHANED")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.orange)
+                    } else if agent.isSelfXguard {
+                        Text("XGUARD")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    if agent.runAtLoad {
+                        Text("RunAtLoad")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("\(agent.scope) · \(agent.programPath ?? agent.plistPath)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+
+            Button("Reveal") {
+                NSWorkspace.shared.activateFileSelecting([URL(fileURLWithPath: agent.plistPath)])
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+            .help("Reveal \(agent.plistPath) in Finder")
+
+            if !agent.isSelfXguard {
+                Button(vm.activeAgentId == agent.id ? "Working..." : (agent.isEnabled ? "Pause" : "Enable")) {
+                    vm.toggleLaunchAgent(agent)
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: agent.isEnabled ? .neutralGrey : .lightGreen, isNightMode: vm.isNightMode))
+                .disabled(vm.activeAgentId != nil)
+
+                if agent.isOrphaned || !agent.isEnabled {
+                    Button("Delete") {
+                        confirmDeleteLaunchAgent(agent)
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                    .disabled(vm.activeAgentId != nil)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var agentsCubeFace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                agentsHeaderBar
+
+                if vm.isLoadingAgents && vm.launchAgents.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Scanning ~/Library/LaunchAgents, /Library/LaunchAgents & /Library/LaunchDaemons...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 36)
+                } else if vm.launchAgents.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "bolt.shield")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.secondary)
+                        Text("No Third-Party LaunchAgents Found")
+                            .font(.headline)
+                        Text("Apple system services (com.apple.*) are excluded to keep this audit clean and safe.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(28)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(vm.launchAgents) { agent in
+                            agentRowView(agent)
+                            if agent.id != vm.launchAgents.last?.id {
                                 Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
                             }
                         }
@@ -5203,6 +6684,17 @@ struct DashboardView: View {
             .help("Rotate to APFS Local Snapshots & clean up space")
 
             Button {
+                vm.showCubeFace(.agents, toggleIfSame: true)
+            } label: {
+                Label("Agents", systemImage: "gearshape.2.fill")
+            }
+            .buttonStyle(SoftActionButtonStyle(
+                tone: vm.activeCubeFace == .agents ? .lightBlue : .neutralGrey,
+                isNightMode: vm.isNightMode
+            ))
+            .help("Rotate to Login Items & LaunchAgents Inspector")
+
+            Button {
                 vm.showCubeFace(.updates, toggleIfSame: true)
             } label: {
                 Label(vm.pendingReleaseVer != nil ? "Update!" : "Updates", systemImage: "shield.lefthalf.filled")
@@ -5248,6 +6740,15 @@ struct DashboardView: View {
             .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
             .disabled(vm.isScanning || vm.isUpdating)
             .help("Empty caches and re-scan /Applications & update feeds")
+
+            Button {
+                vm.previewDryRunUpdates()
+            } label: {
+                Label(vm.isPreparingDryRun ? "Previewing..." : "Dry-Run", systemImage: "checklist")
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+            .disabled(vm.isScanning || vm.isUpdating || vm.isPreparingDryRun || !vm.items.contains(where: { vm.canAutoUpdate($0) }))
+            .help("Preview exact stable URLs, sizes, CLI commands & Team ID pins before downloading")
 
             Button {
                 if vm.activeCubeFace != .main { vm.showCubeFace(.main) }
@@ -5331,6 +6832,12 @@ struct DashboardView: View {
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .backups)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else if vm.activeCubeFace == .agents {
+                        agentsCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .agents)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else if vm.activeCubeFace == .updates {
                         updatesCubeFace
                             .frame(width: geo.size.width, height: geo.size.height)
@@ -5369,6 +6876,12 @@ struct DashboardView: View {
         .frame(minWidth: 640, minHeight: 480)
         .sheet(isPresented: $vm.showAppManagementPrompt) {
             AppManagementSetupSheet(vm: vm)
+        }
+        .sheet(item: $vm.xRayReport) { report in
+            AppSecurityXRaySheet(vm: vm, report: report)
+        }
+        .sheet(item: $vm.dryRunPlan) { plan in
+            DryRunPreviewSheet(vm: vm, plan: plan)
         }
         .onReceive(vm.$searchFocusTick.dropFirst()) { _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -6386,6 +7899,32 @@ trap 'rm -f "$LOCK_FILE"' EXIT
 if pmset -g batt | grep -q "Battery Power"; then
   log "Running on battery power; deferring upgrades until AC power is connected."
   exit 0
+fi
+
+# Respect in-app Xguard Travel Mode & Quiet Hours policy (~/.config/sequoiaguard/travel-policy.env)
+TRAVEL_POLICY_FILE="$HOME/.config/sequoiaguard/travel-policy.env"
+if [[ -f "$TRAVEL_POLICY_FILE" ]]; then
+  source "$TRAVEL_POLICY_FILE" 2>/dev/null || true
+  if [[ "${PAUSE_BATTERY_HOTSPOT:-0}" == "1" ]] && pmset -g batt | grep -q "Battery Power"; then
+    log "Travel Mode active on Battery Power; skipping scheduled update."
+    exit 0
+  fi
+  if [[ "${QUIET_HOURS_ENABLED:-0}" == "1" ]]; then
+    CUR_HOUR=$(date +%H)
+    CUR_HOUR=$((10#$CUR_HOUR))
+    QS=$((10#${QUIET_START_HOUR:-22}))
+    QE=$((10#${QUIET_END_HOUR:-7}))
+    IN_QUIET=0
+    if (( QS > QE )); then
+      (( CUR_HOUR >= QS || CUR_HOUR < QE )) && IN_QUIET=1
+    elif (( QS < QE )); then
+      (( CUR_HOUR >= QS && CUR_HOUR < QE )) && IN_QUIET=1
+    fi
+    if (( IN_QUIET == 1 )); then
+      log "Quiet Hours active (${QS}:00-${QE}:00); skipping scheduled update."
+      exit 0
+    fi
+  fi
 fi
 
 # Verify network reachability before invoking package managers
