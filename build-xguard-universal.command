@@ -3327,11 +3327,14 @@ final class UpdaterViewModel: ObservableObject {
             }
 
             let targetPath = backup.targetRestorePath
-            let direct = fm.fileExists(atPath: targetPath)
-                ? self.tryDirectUserReplace(newAppPath: backup.backupPath, targetAppPath: targetPath)
-                : (self.runShell("ditto " + self.shellEscape(backup.backupPath) + " " + self.shellEscape(targetPath)).status == 0 ? (true, nil) : (false, "Admin required"))
+            let directOk: Bool
+            if fm.fileExists(atPath: targetPath) {
+                directOk = self.tryDirectUserReplace(newAppPath: backup.backupPath, targetAppPath: targetPath).ok
+            } else {
+                directOk = self.runShell("ditto " + self.shellEscape(backup.backupPath) + " " + self.shellEscape(targetPath)).status == 0
+            }
             let finalRes: (ok: Bool, message: String)
-            if direct.ok {
+            if directOk {
                 _ = self.runShell("/usr/bin/xattr -dr com.apple.quarantine " + self.shellEscape(targetPath) + " 2>/dev/null || true")
                 finalRes = (true, "Restored \(backup.appDisplayName) v\(backup.versionLabel) cleanly.")
             } else {
