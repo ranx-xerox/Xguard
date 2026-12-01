@@ -4877,7 +4877,7 @@ final class UpdaterViewModel: ObservableObject {
                 ghStatusNote = "Private GitHub token rejected or expired (HTTP \(gh.status))"
             } else if ghToken == nil {
                 needsTokenSetup = true
-                ghStatusNote = "Private repo — add a Read-only token in GitHub & Token… to enable 1-click self-updates"
+                ghStatusNote = "Private repo — click this row (or About → Configure GitHub & Token…) to add a Read-only token"
             } else {
                 needsTokenSetup = true
                 let apiMsg = (gh.data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["message"] as? String) ?? "Not Found"
@@ -4919,6 +4919,7 @@ enum SoftButtonTone {
     case lightGreen
     case lightOrange
     case neutralGrey
+    case contrastGrey
 }
 
 struct SoftActionButtonStyle: ButtonStyle {
@@ -4974,6 +4975,18 @@ struct SoftActionButtonStyle: ButtonStyle {
                 Color(red: 0.22, green: 0.24, blue: 0.28),
                 Color(red: 0.34, green: 0.36, blue: 0.42),
                 Color(red: 0.88, green: 0.90, blue: 0.94)
+            )
+        case (.contrastGrey, false):
+            return (
+                Color(red: 0.24, green: 0.26, blue: 0.30),
+                Color(red: 0.16, green: 0.18, blue: 0.22),
+                Color(red: 0.96, green: 0.97, blue: 0.99)
+            )
+        case (.contrastGrey, true):
+            return (
+                Color(red: 0.84, green: 0.86, blue: 0.90),
+                Color(red: 0.93, green: 0.95, blue: 0.98),
+                Color(red: 0.11, green: 0.12, blue: 0.15)
             )
         }
     }
@@ -5569,6 +5582,10 @@ struct DashboardView: View {
     @ObservedObject var vm: UpdaterViewModel
     @FocusState private var isSearchFocused: Bool
     @State private var showBatteryPopover: Bool = false
+    @State private var showHiddenHover: Bool = false
+    @State private var showHalfSnapHover: Bool = false
+    @State private var hiddenHoverWork: DispatchWorkItem?
+    @State private var halfSnapHoverWork: DispatchWorkItem?
     @State private var auditExportJSON: Bool = true
     @State private var auditExportCSV: Bool = false
 
@@ -5955,6 +5972,59 @@ struct DashboardView: View {
         }
     }
 
+    private var goldenSetupProfileCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Golden Setup Profile (~2 KB JSON)")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Unlike Time Machine (which backs up gigabytes of full apps), this saves only your tiny Xguard config recipe — zero app binaries stored.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    vm.exportGoldenProfile()
+                } label: {
+                    Label("Export Profile…", systemImage: "arrow.up.doc")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .help("Save pinned apps, Team ID security pins, Travel Mode & cleanup preferences to a ~2 KB JSON file")
+
+                Button {
+                    vm.importGoldenProfile()
+                } label: {
+                    Label("Import & Restore…", systemImage: "arrow.down.doc")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                .help("Restore your saved Golden Setup Profile JSON onto this Mac")
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("How to restore your profile settings in Xguard:")
+                    .font(.caption.weight(.bold))
+                Text("1. Save your Xguard-Golden-Profile-*.json safely (iCloud Drive, USB, or email) via Export Profile….")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("2. On a fresh macOS install or after reinstalling Xguard, open Update Xguard → click Import & Restore… and select that JSON file.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("3. Confirm to immediately restore your Pinned Apps, verified Apple Team ID pins, Travel Mode, Quiet Hours & Backup retention without touching installed apps.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let note = vm.profileStatusNote {
+                Text(note)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+    }
+
     private var updatesCubeFace: some View {
         let readyApps = vm.items.filter { vm.canAutoUpdate($0) }
         let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
@@ -5970,7 +6040,7 @@ struct DashboardView: View {
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Xguard Updates & Security Audit")
+                        Text("Update Xguard & Security Audit")
                             .font(.headline)
                         Text(vm.selfUpdateCheckedAt.map { "Installed v\(appVer) · Last checked \($0)" } ?? "Installed v\(appVer)")
                             .font(.caption)
@@ -5993,11 +6063,6 @@ struct DashboardView: View {
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
                     .disabled(vm.isCheckingSelfUpdate)
-
-                    Button("GitHub & Token…") {
-                        (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
                     Button("Privacy & Security…") {
                         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?General") {
@@ -6024,57 +6089,6 @@ struct DashboardView: View {
                     .help("Rotate to Security Audit Export (JSON / CSV)")
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Golden Setup Profile (~2 KB JSON)")
-                                .font(.subheadline.weight(.semibold))
-                            Text("Unlike Time Machine (which backs up gigabytes of full apps), this saves only your tiny Xguard config recipe — zero app binaries stored.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Button {
-                            vm.exportGoldenProfile()
-                        } label: {
-                            Label("Export Profile…", systemImage: "arrow.up.doc")
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                        .help("Save pinned apps, Team ID security pins, Travel Mode & cleanup preferences to a ~2 KB JSON file")
-
-                        Button {
-                            vm.importGoldenProfile()
-                        } label: {
-                            Label("Import & Restore…", systemImage: "arrow.down.doc")
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-                        .help("Restore your saved Golden Setup Profile JSON onto this Mac")
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("How to restore your profile settings in Xguard:")
-                            .font(.caption.weight(.bold))
-                        Text("1. Save your Xguard-Golden-Profile-*.json safely (iCloud Drive, USB, or email) via Export Profile….")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("2. On a fresh macOS install or after reinstalling Xguard, open Updates → click Import & Restore… and select that JSON file.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text("3. Confirm to immediately restore your Pinned Apps, verified Apple Team ID pins, Travel Mode, Quiet Hours & Backup retention without touching installed apps.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let note = vm.profileStatusNote {
-                        Text(note)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
-
                 if vm.isCheckingSelfUpdate && vm.selfUpdateRows.isEmpty {
                     HStack(spacing: 10) {
                         ProgressView()
@@ -6084,6 +6098,8 @@ struct DashboardView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 36)
+
+                    goldenSetupProfileCard
                 } else {
                     if let newVer = vm.pendingReleaseVer {
                         HStack(spacing: 10) {
@@ -6107,6 +6123,7 @@ struct DashboardView: View {
 
                     VStack(spacing: 0) {
                         ForEach(Array(vm.selfUpdateRows.enumerated()), id: \.element.id) { idx, row in
+                            let isReleaseRow = row.label.hasPrefix("Xguard Release")
                             HStack(spacing: 10) {
                                 Circle()
                                     .fill(row.isWarning ? Color.orange : Color.green)
@@ -6119,9 +6136,25 @@ struct DashboardView: View {
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                                 Spacer()
+                                if isReleaseRow {
+                                    HStack(spacing: 4) {
+                                        Text(row.isWarning ? "Configure Token…" : "GitHub Settings")
+                                            .font(.caption2.weight(.semibold))
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 9, weight: .bold))
+                                    }
+                                    .foregroundStyle(row.isWarning ? Color.orange : Color.secondary)
+                                }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if isReleaseRow {
+                                    (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
+                                }
+                            }
+                            .help(isReleaseRow ? "Click to configure GitHub repository & Read-only token" : "")
                             if idx < vm.selfUpdateRows.count - 1 {
                                 Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
                             }
@@ -6129,6 +6162,8 @@ struct DashboardView: View {
                     }
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                    goldenSetupProfileCard
 
                     HStack(spacing: 10) {
                         Image(systemName: readyApps.isEmpty ? "checkmark.circle.fill" : "square.stack.3d.up.fill")
@@ -6183,7 +6218,7 @@ struct DashboardView: View {
                     Button {
                         vm.showCubeFace(.updates)
                     } label: {
-                        Label("Updates", systemImage: "chevron.left")
+                        Label("Update Xguard", systemImage: "chevron.left")
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
@@ -6382,7 +6417,7 @@ struct DashboardView: View {
                     Button {
                         vm.showCubeFace(.updates)
                     } label: {
-                        Label("Updates & CVEs", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Update Xguard", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
                 }
@@ -6984,41 +7019,40 @@ struct DashboardView: View {
     private var dashboardHeroHeader: some View {
         if vm.isCompactHeader {
             HStack(spacing: 8) {
+                if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
+                   let headerIcon = NSImage(contentsOfFile: iconPath) {
+                    Button {
+                        vm.showCubeFace(.about, toggleIfSame: true)
+                    } label: {
+                        Image(nsImage: headerIcon)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 24, height: 24)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Rotate to About Xguard")
+                }
+                Text("Xguard")
+                    .font(.headline.bold())
+                    .help(vm.statusMessage)
                 Button {
                     vm.showCubeFace(.about, toggleIfSame: true)
                 } label: {
-                    HStack(spacing: 7) {
-                        if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
-                           let headerIcon = NSImage(contentsOfFile: iconPath) {
-                            Image(nsImage: headerIcon)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 24, height: 24)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        Text("Xguard")
-                            .font(.headline.bold())
-                        Image(systemName: "info.circle")
-                            .font(.caption)
-                            .foregroundStyle(vm.activeCubeFace == .about ? Color.accentColor : .secondary)
-                    }
+                    Label("About", systemImage: "info.circle")
+                        .font(.caption2.weight(.semibold))
                 }
-                .buttonStyle(.plain)
-                .help("About Xguard")
-
-                Text("·")
-                    .foregroundStyle(.secondary)
-                Text(vm.statusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                .buttonStyle(SoftActionButtonStyle(
+                    tone: vm.activeCubeFace == .about ? .lightBlue : .contrastGrey,
+                    isNightMode: vm.isNightMode
+                ))
+                .help("Rotate to About Xguard")
                 Spacer(minLength: 4)
                 compactHeaderToggleButton
             }
         } else {
             ZStack(alignment: .topTrailing) {
-                VStack(spacing: 5) {
+                VStack(spacing: 6) {
                     if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
                        let headerIcon = NSImage(contentsOfFile: iconPath) {
                         Button {
@@ -7041,6 +7075,7 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Text("Xguard")
                             .font(.title2.bold())
+                            .help(vm.statusMessage)
                         Button {
                             vm.showCubeFace(.about, toggleIfSame: true)
                         } label: {
@@ -7048,16 +7083,11 @@ struct DashboardView: View {
                                 .font(.caption2.weight(.semibold))
                         }
                         .buttonStyle(SoftActionButtonStyle(
-                            tone: vm.activeCubeFace == .about ? .lightBlue : .neutralGrey,
+                            tone: vm.activeCubeFace == .about ? .lightBlue : .contrastGrey,
                             isNightMode: vm.isNightMode
                         ))
                         .help("Rotate to About Xguard")
                     }
-                    Text(vm.statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                 }
                 .frame(maxWidth: .infinity)
                 compactHeaderToggleButton
@@ -7093,7 +7123,40 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
+    private var hiddenFoldersInfoPopover: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Hidden Folders (Finder)", systemImage: "eye.fill")
+                .font(.subheadline.weight(.semibold))
+            Text("Shows or hides hidden system files and dotfiles in Finder (such as ~/Library, .ssh, .zshrc, and .git).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("Applies immediately by updating Finder's AppleShowAllFiles preference and restarting Finder — zero password prompts.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(width: 265)
+    }
+
+    @ViewBuilder
+    private var halfSnapInfoPopover: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Half Snap (Window Tiling)", systemImage: "rectangle.split.2x1")
+                .font(.subheadline.weight(.semibold))
+            Text("Enables edge drag-to-snap on macOS 15+: drag any window to the left or right screen edge to tile it to 50% of your display.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("Applies immediately to macOS WindowManager & Dock settings — zero password prompts.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(width: 265)
+    }
+
+    @ViewBuilder
     private var dashboardToolbarRow: some View {
+        let hasUpdatableApps = vm.items.contains(where: { vm.canAutoUpdate($0) })
         CenteredWrapLayout(spacing: 7, lineSpacing: 6) {
             Toggle(isOn: Binding(
                 get: { vm.showHiddenFinderFiles },
@@ -7105,7 +7168,19 @@ struct DashboardView: View {
             .toggleStyle(.switch)
             .controlSize(.small)
             .disabled(vm.isTogglingHiddenFiles)
-            .help("Toggle Finder AppleShowAllFiles and restart Finder immediately (zero password prompts)")
+            .onHover { hovering in
+                hiddenHoverWork?.cancel()
+                if hovering {
+                    let item = DispatchWorkItem { showHiddenHover = true }
+                    hiddenHoverWork = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: item)
+                } else {
+                    showHiddenHover = false
+                }
+            }
+            .popover(isPresented: $showHiddenHover, arrowEdge: .bottom) {
+                hiddenFoldersInfoPopover
+            }
 
             Toggle(isOn: Binding(
                 get: { vm.edgeSnapEnabled },
@@ -7117,7 +7192,19 @@ struct DashboardView: View {
             .toggleStyle(.switch)
             .controlSize(.small)
             .disabled(vm.isTogglingEdgeSnap)
-            .help("Drag windows to left/right screen edge to snap half-screen (Windows 11 style, macOS 15+)")
+            .onHover { hovering in
+                halfSnapHoverWork?.cancel()
+                if hovering {
+                    let item = DispatchWorkItem { showHalfSnapHover = true }
+                    halfSnapHoverWork = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: item)
+                } else {
+                    showHalfSnapHover = false
+                }
+            }
+            .popover(isPresented: $showHalfSnapHover, arrowEdge: .bottom) {
+                halfSnapInfoPopover
+            }
 
             Button {
                 vm.showCubeFace(.backups, toggleIfSame: true)
@@ -7144,34 +7231,13 @@ struct DashboardView: View {
             Button {
                 vm.showCubeFace(.updates, toggleIfSame: true)
             } label: {
-                Label(vm.pendingReleaseVer != nil ? "Update!" : "Updates", systemImage: "shield.lefthalf.filled")
+                Label(vm.pendingReleaseVer != nil ? "Update Xguard!" : "Update Xguard", systemImage: "shield.lefthalf.filled")
             }
             .buttonStyle(SoftActionButtonStyle(
                 tone: vm.activeCubeFace == .updates || vm.activeCubeFace == .audit || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to Xguard Updates, Audit Export & Golden Profile (⌘U)")
-
-            Button {
-                showBatteryPopover.toggle()
-            } label: {
-                Label(
-                    "Battery",
-                    systemImage: vm.travelModePauseReason != nil
-                        ? (vm.isWithinQuietHours() ? "moon.zzz.fill" : "battery.25")
-                        : "battery.100.bolt"
-                )
-            }
-            .buttonStyle(SoftActionButtonStyle(
-                tone: vm.travelModePauseReason != nil
-                    ? .lightOrange
-                    : ((vm.pauseOnBatteryOrHotspot || vm.quietHoursEnabled) ? .lightGreen : .neutralGrey),
-                isNightMode: vm.isNightMode
-            ))
-            .help("Travel Mode (Battery / Hotspot Pause) & Quiet Hours schedule")
-            .popover(isPresented: $showBatteryPopover, arrowEdge: .bottom) {
-                batterySchedulePopover
-            }
+            .help("Rotate to Update Xguard, Audit Export & Golden Profile (⌘U)")
 
             Button {
                 vm.showCubeFace(.myMac, toggleIfSame: true)
@@ -7210,13 +7276,36 @@ struct DashboardView: View {
             .help("Empty caches and re-scan /Applications & update feeds")
 
             Button {
-                vm.previewDryRunUpdates()
+                showBatteryPopover.toggle()
             } label: {
-                Label(vm.isPreparingDryRun ? "Previewing..." : "Dry-Run", systemImage: "checklist")
+                Label(
+                    "Battery",
+                    systemImage: vm.travelModePauseReason != nil
+                        ? (vm.isWithinQuietHours() ? "moon.zzz.fill" : "battery.25")
+                        : "battery.100.bolt"
+                )
             }
-            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-            .disabled(vm.isScanning || vm.isUpdating || vm.isPreparingDryRun || !vm.items.contains(where: { vm.canAutoUpdate($0) }))
-            .help("Preview exact stable URLs, sizes, CLI commands & Team ID pins before downloading")
+            .buttonStyle(SoftActionButtonStyle(
+                tone: vm.travelModePauseReason != nil
+                    ? .lightOrange
+                    : ((vm.pauseOnBatteryOrHotspot || vm.quietHoursEnabled) ? .lightGreen : .neutralGrey),
+                isNightMode: vm.isNightMode
+            ))
+            .help("Travel Mode (Battery / Hotspot Pause) & Quiet Hours schedule")
+            .popover(isPresented: $showBatteryPopover, arrowEdge: .bottom) {
+                batterySchedulePopover
+            }
+
+            if hasUpdatableApps {
+                Button {
+                    vm.previewDryRunUpdates()
+                } label: {
+                    Label(vm.isPreparingDryRun ? "Previewing..." : "Dry-Run", systemImage: "checklist")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .disabled(vm.isScanning || vm.isUpdating || vm.isPreparingDryRun)
+                .help("Preview exact stable URLs, sizes, CLI commands & Team ID pins before downloading")
+            }
 
             Button {
                 if vm.activeCubeFace != .main { vm.showCubeFace(.main) }
@@ -7225,7 +7314,7 @@ struct DashboardView: View {
                 Label(vm.isUpdating ? "Updating..." : "Update All", systemImage: "arrow.down.circle.fill")
             }
             .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-            .disabled(vm.isScanning || vm.isUpdating || !vm.items.contains(where: { vm.canAutoUpdate($0) }))
+            .disabled(vm.isScanning || vm.isUpdating || !hasUpdatableApps)
         }
     }
 
