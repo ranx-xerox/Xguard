@@ -466,10 +466,32 @@ enum DepItemCompare {
 enum CubeFace: Int, Equatable {
     case main = 0
     case backups = 1
-    case snapshots = 2
-    case agents = 3
-    case updates = 4
-    case about = 5
+    case agents = 2
+    case updates = 3
+    case audit = 4
+    case myMac = 5
+    case about = 6
+}
+
+enum BackupsSubTab: String, CaseIterable, Identifiable {
+    case rollbacks = "App Rollbacks"
+    case snapshots = "APFS Snapshots"
+    var id: String { rawValue }
+}
+
+struct MacSpecRow: Identifiable {
+    let id = UUID()
+    let label: String
+    let value: String
+}
+
+struct MacSpecsReport {
+    let modelTitle: String
+    let chipSummary: String
+    let isPortableMac: Bool
+    let hardwareRows: [MacSpecRow]
+    let softwareRows: [MacSpecRow]
+    let collectedAt: String
 }
 
 enum AppFilterMode: String, CaseIterable, Identifiable {
@@ -654,6 +676,10 @@ final class UpdaterViewModel: ObservableObject {
     @Published var dryRunPlan: DryRunPlanReport? = nil
     @Published var isPreparingDryRun: Bool = false
     @Published var profileStatusNote: String? = nil
+    @Published var backupsSubTab: BackupsSubTab = .rollbacks
+    @Published var macSpecs: MacSpecsReport? = nil
+    @Published var isLoadingMacSpecs: Bool = false
+    @Published var auditStatusNote: String? = nil
 
     private let includeHomebrew = false
     private let includeMas = true
@@ -826,6 +852,20 @@ final class UpdaterViewModel: ObservableObject {
         saveTravelPolicyEnv()
     }
 
+    func setQuietStartHour(_ hour: Int) {
+        let clamped = max(0, min(23, hour))
+        quietStartHour = clamped
+        UserDefaults.standard.set(clamped, forKey: quietStartHourStorageKey)
+        saveTravelPolicyEnv()
+    }
+
+    func setQuietEndHour(_ hour: Int) {
+        let clamped = max(0, min(23, hour))
+        quietEndHour = clamped
+        UserDefaults.standard.set(clamped, forKey: quietEndHourStorageKey)
+        saveTravelPolicyEnv()
+    }
+
     func isWithinQuietHours(date: Date = Date()) -> Bool {
         guard quietHoursEnabled else { return false }
         let hr = Calendar.current.component(.hour, from: date)
@@ -869,12 +909,13 @@ final class UpdaterViewModel: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
                 if face == .updates && self.selfUpdateRows.isEmpty && !self.isCheckingSelfUpdate {
                     self.checkSelfUpdatesAndSecurity()
-                } else if face == .snapshots && !self.isLoadingSnapshots {
-                    self.loadApfsSnapshots()
-                } else if face == .backups && !self.isLoadingBackups {
-                    self.loadBackups()
+                } else if face == .backups {
+                    if !self.isLoadingBackups { self.loadBackups() }
+                    if !self.isLoadingSnapshots { self.loadApfsSnapshots() }
                 } else if face == .agents && !self.isLoadingAgents {
                     self.loadLaunchAgents()
+                } else if face == .myMac && self.macSpecs == nil && !self.isLoadingMacSpecs {
+                    self.loadMacSpecs()
                 }
             }
         }
@@ -4025,8 +4066,10 @@ final class UpdaterViewModel: ObservableObject {
             do {
                 try csvText.write(to: destUrl, atomically: true, encoding: .utf8)
                 statusMessage = "Exported CSV audit to \(destUrl.lastPathComponent)."
+                auditStatusNote = "Saved CSV audit to \(destUrl.lastPathComponent)."
             } catch {
                 statusMessage = "CSV export failed: \(error.localizedDescription)"
+                auditStatusNote = "CSV export failed: \(error.localizedDescription)"
             }
         } else {
             let payload: [String: Any] = [
@@ -4065,11 +4108,267 @@ final class UpdaterViewModel: ObservableObject {
                 do {
                     try data.write(to: destUrl)
                     statusMessage = "Exported JSON audit to \(destUrl.lastPathComponent)."
+                    auditStatusNote = "Saved JSON audit to \(destUrl.lastPathComponent)."
                 } catch {
                     statusMessage = "JSON export failed: \(error.localizedDescription)"
+                    auditStatusNote = "JSON export failed: \(error.localizedDescription)"
                 }
             }
         }
+    }
+
+    func exportSecurityAuditFormats(includeJSON: Bool, includeCSV: Bool) {
+        guard includeJSON || includeCSV else { return }
+        if includeJSON && !includeCSV {
+            exportSecurityAudit(asCSV: false)
+            return
+        }
+        if includeCSV && !includeJSON {
+            exportSecurityAudit(asCSV: true)
+            return
+        }
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        let dateTag = df.string(from: Date())
+        let isoNow = ISO8601DateFormatter().string(from: Date())
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+
+        let panel = NSOpenPanel()
+        panel.title = "Choose Folder to Export JSON + CSV Audit Reports"
+        panel.prompt = "Export Both"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let dirUrl = panel.url else { return }
+
+        let jsonUrl = dirUrl.appendingPathComponent("Xguard-Security-Audit-\(dateTag).json")
+        let csvUrl = dirUrl.appendingPathComponent("Xguard-Security-Audit-\(dateTag).csv")
+
+        var rows: [String] = ["Section,Name,Status,VersionOrDetail,TargetOrMetadata"]
+        rows.append(["Posture", "macOS Firewall", firewallEnabled == true ? "ON" : "OFF", firewallDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Posture", "Stealth Mode", stealthEnabled == true ? "ON" : "OFF", stealthDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Posture", "FileVault", fileVaultEnabled == true ? "ON" : "OFF", fileVaultDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Posture", "Gatekeeper", gatekeeperEnabled == true ? "ON" : "OFF", gatekeeperDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Posture", "XProtect", xprotectEnabled == true ? "ON" : "OFF", xprotectDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Posture", "SIP", sipEnabled == true ? "ON" : "OFF", sipDetail, ""].map(csvEscape).joined(separator: ","))
+        for row in selfUpdateRows {
+            rows.append(["Audit", row.label, row.isWarning ? "WARNING" : "OK", row.detail, isoNow].map(csvEscape).joined(separator: ","))
+        }
+        for item in items {
+            let st = item.brokenReason != nil ? "GHOST" : (item.isPinned ? "PINNED" : (item.isOutdated ? "OUTDATED" : "CURRENT"))
+            let ver = "\(item.installedVersion) -> \(item.latestVersion)"
+            let meta = [item.manager, item.archLabel ?? "", item.appPath ?? ""].filter { !$0.isEmpty }.joined(separator: " | ")
+            rows.append(["Application", item.name, st, ver, meta].map(csvEscape).joined(separator: ","))
+        }
+
+        let payload: [String: Any] = [
+            "generatedAt": isoNow,
+            "xguardVersion": appVer,
+            "osVersion": currentOSVersion,
+            "hostName": Host.current().localizedName ?? "Mac",
+            "systemPosture": [
+                "firewallEnabled": firewallEnabled as Any,
+                "stealthEnabled": stealthEnabled as Any,
+                "fileVaultEnabled": fileVaultEnabled as Any,
+                "gatekeeperEnabled": gatekeeperEnabled as Any,
+                "xprotectEnabled": xprotectEnabled as Any,
+                "sipEnabled": sipEnabled as Any,
+                "travelModePauseBatteryHotspot": pauseOnBatteryOrHotspot,
+                "quietHoursEnabled": quietHoursEnabled
+            ],
+            "pinnedTeamIds": loadPinnedTeamIds(),
+            "auditChecks": selfUpdateRows.map { [
+                "label": $0.label,
+                "detail": $0.detail,
+                "isWarning": $0.isWarning
+            ] },
+            "applications": items.map { [
+                "name": $0.name,
+                "manager": $0.manager,
+                "installedVersion": $0.installedVersion,
+                "latestVersion": $0.latestVersion,
+                "isOutdated": $0.isOutdated,
+                "isPinned": $0.isPinned,
+                "arch": $0.archLabel ?? "",
+                "path": $0.appPath ?? ""
+            ] }
+        ]
+
+        do {
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+                try data.write(to: jsonUrl)
+            }
+            try rows.joined(separator: "\n").write(to: csvUrl, atomically: true, encoding: .utf8)
+            auditStatusNote = "Exported both JSON & CSV reports into \(dirUrl.lastPathComponent)/."
+            statusMessage = "Exported JSON + CSV security audits."
+        } catch {
+            auditStatusNote = "Dual export failed: \(error.localizedDescription)"
+            statusMessage = "Audit export failed."
+        }
+    }
+
+    // MARK: - About My Mac (Hardware & Software Specifications)
+    func loadMacSpecs() {
+        guard !isLoadingMacSpecs else { return }
+        isLoadingMacSpecs = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let hwModel = self.runShell("sysctl -n hw.model 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cpuBrand = self.runShell("sysctl -n machdep.cpu.brand_string 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let totalCores = self.runShell("sysctl -n hw.ncpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pCores = self.runShell("sysctl -n hw.perflevel0.logicalcpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let eCores = self.runShell("sysctl -n hw.perflevel1.logicalcpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let spOut = self.runShell("/usr/sbin/system_profiler SPHardwareDataType SPDisplaysDataType 2>/dev/null || true").stdout
+            var modelName = ""
+            var chipName = ""
+            var serialNum = ""
+            var gpuModels: [String] = []
+            var displayRes: [String] = []
+            for rawLine in spOut.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if modelName.isEmpty && line.hasPrefix("Model Name:") {
+                    modelName = line.replacingOccurrences(of: "Model Name:", with: "").trimmingCharacters(in: .whitespaces)
+                } else if chipName.isEmpty && (line.hasPrefix("Chip:") || line.hasPrefix("Processor Name:")) {
+                    chipName = line.replacingOccurrences(of: "Chip:", with: "")
+                        .replacingOccurrences(of: "Processor Name:", with: "")
+                        .trimmingCharacters(in: .whitespaces)
+                } else if serialNum.isEmpty && line.hasPrefix("Serial Number") {
+                    if let colon = line.firstIndex(of: ":") {
+                        serialNum = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                    }
+                } else if line.hasPrefix("Chipset Model:") {
+                    let g = line.replacingOccurrences(of: "Chipset Model:", with: "").trimmingCharacters(in: .whitespaces)
+                    if !g.isEmpty && !gpuModels.contains(g) { gpuModels.append(g) }
+                } else if line.hasPrefix("Resolution:") {
+                    let r = line.replacingOccurrences(of: "Resolution:", with: "").trimmingCharacters(in: .whitespaces)
+                    if !r.isEmpty { displayRes.append(r) }
+                }
+            }
+
+            let memBytes = ProcessInfo.processInfo.physicalMemory
+            let memGb = Int(round(Double(memBytes) / 1_073_741_824.0))
+            let ramLabel = "\(memGb) GB Unified / Physical RAM"
+
+            var coreSummary = totalCores.isEmpty ? "\(ProcessInfo.processInfo.processorCount) cores" : "\(totalCores) cores"
+            if !pCores.isEmpty && !eCores.isEmpty {
+                coreSummary += " (\(pCores) Performance + \(eCores) Efficiency)"
+            }
+
+            let fmt = ByteCountFormatter()
+            fmt.allowedUnits = [.useGB, .useTB]
+            fmt.countStyle = .decimal
+            var diskSummary = "Unavailable"
+            if let fs = try? FileManager.default.attributesOfFileSystem(forPath: "/"),
+               let total = fs[.systemSize] as? NSNumber,
+               let free = fs[.systemFreeSize] as? NSNumber {
+                let totalStr = fmt.string(fromByteCount: total.int64Value)
+                let freeStr = fmt.string(fromByteCount: free.int64Value)
+                diskSummary = "\(freeStr) available of \(totalStr)"
+            }
+
+            let battOut = self.runShell("/usr/bin/pmset -g batt 2>/dev/null || true").stdout
+            let hasBattery = battOut.contains("InternalBattery")
+            var powerSummary = "Desktop AC Power (No Internal Battery)"
+            if hasBattery {
+                let lines = battOut.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+                if let bLine = lines.first(where: { $0.contains("InternalBattery") }) {
+                    let cleaned = bLine.replacingOccurrences(of: "\t", with: " ")
+                    powerSummary = cleaned
+                } else {
+                    powerSummary = self.isOnBatteryPower ? "On Battery Power" : "AC Power Connected"
+                }
+            }
+
+            #if arch(arm64)
+            let archLabel = "Apple Silicon (arm64)"
+            #else
+            let archLabel = "Intel (x86_64)"
+            #endif
+
+            let osName = self.runShell("sw_vers -productName 2>/dev/null || echo macOS").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let osVer = self.runShell("sw_vers -productVersion 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let osBuild = self.runShell("sw_vers -buildVersion 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let kernel = self.runShell("uname -sr 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let localIp = self.runShell("ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo 'Offline / Local'").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let upSec = Int(ProcessInfo.processInfo.systemUptime)
+            let days = upSec / 86400
+            let hrs = (upSec % 86400) / 3600
+            let mins = (upSec % 3600) / 60
+            let uptimeStr = days > 0 ? "\(days)d \(hrs)h \(mins)m" : "\(hrs)h \(mins)m"
+
+            let brewVer = self.runShell("brew --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let swiftVer = self.runShell("swift --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let gitVer = self.runShell("git --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let resolvedModel = modelName.isEmpty ? (hwModel.isEmpty ? "Mac" : hwModel) : (hwModel.isEmpty ? modelName : "\(modelName) (\(hwModel))")
+            let resolvedChip = !chipName.isEmpty ? chipName : (!cpuBrand.isEmpty ? cpuBrand : archLabel)
+
+            var hwRows: [MacSpecRow] = [
+                MacSpecRow(label: "Model", value: resolvedModel),
+                MacSpecRow(label: "Chip / Processor", value: resolvedChip),
+                MacSpecRow(label: "CPU Cores", value: coreSummary),
+                MacSpecRow(label: "Architecture", value: archLabel),
+                MacSpecRow(label: "Memory (RAM)", value: ramLabel),
+                MacSpecRow(label: "Graphics (GPU)", value: gpuModels.isEmpty ? resolvedChip : gpuModels.joined(separator: " · ")),
+                MacSpecRow(label: "Display(s)", value: displayRes.isEmpty ? "Built-in / External Display" : displayRes.joined(separator: " | ")),
+                MacSpecRow(label: "Boot Disk (/)", value: diskSummary),
+                MacSpecRow(label: "Power / Battery", value: powerSummary)
+            ]
+            if !serialNum.isEmpty {
+                hwRows.append(MacSpecRow(label: "Serial Number", value: serialNum))
+            }
+
+            let postureSummary = [
+                "Firewall: \(self.firewallEnabled == true ? "ON" : "OFF")",
+                "Stealth: \(self.stealthEnabled == true ? "ON" : "OFF")",
+                "FileVault: \(self.fileVaultEnabled == true ? "ON" : "OFF")",
+                "SIP: \(self.sipEnabled == true ? "ON" : "OFF")"
+            ].joined(separator: " · ")
+
+            let swRows: [MacSpecRow] = [
+                MacSpecRow(label: "Operating System", value: "\(osName) \(osVer.isEmpty ? self.currentOSVersion : osVer)\(osBuild.isEmpty ? "" : " (\(osBuild))")"),
+                MacSpecRow(label: "Kernel", value: kernel.isEmpty ? "Darwin" : kernel),
+                MacSpecRow(label: "Computer Name", value: Host.current().localizedName ?? ProcessInfo.processInfo.hostName),
+                MacSpecRow(label: "Current User", value: NSUserName()),
+                MacSpecRow(label: "System Uptime", value: uptimeStr),
+                MacSpecRow(label: "Local IP Address", value: localIp.isEmpty ? "Offline / Local" : localIp),
+                MacSpecRow(label: "Security Posture", value: postureSummary),
+                MacSpecRow(label: "Managed Apps", value: "\(self.items.count) tracked · \(self.loadPinnedTeamIds().count) Team ID(s) pinned"),
+                MacSpecRow(label: "Homebrew", value: brewVer.isEmpty ? "Not installed" : brewVer),
+                MacSpecRow(label: "Swift Toolchain", value: swiftVer.isEmpty ? "Not installed" : swiftVer),
+                MacSpecRow(label: "Git", value: gitVer.isEmpty ? "Not installed" : gitVer)
+            ]
+
+            let df = DateFormatter()
+            df.dateFormat = "HH:mm:ss"
+            let report = MacSpecsReport(
+                modelTitle: resolvedModel,
+                chipSummary: "\(resolvedChip) · \(memGb) GB RAM",
+                isPortableMac: hasBattery,
+                hardwareRows: hwRows,
+                softwareRows: swRows,
+                collectedAt: df.string(from: Date())
+            )
+            DispatchQueue.main.async {
+                self.macSpecs = report
+                self.isLoadingMacSpecs = false
+            }
+        }
+    }
+
+    func copyMacSpecsToClipboard() {
+        guard let specs = macSpecs else { return }
+        var lines: [String] = ["=== About My Mac (\(specs.collectedAt)) ===", "", "[Hardware]"]
+        for r in specs.hardwareRows { lines.append("\(r.label): \(r.value)") }
+        lines.append("")
+        lines.append("[Software & Security]")
+        for r in specs.softwareRows { lines.append("\(r.label): \(r.value)") }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        statusMessage = "Copied Mac hardware & software specs to clipboard."
     }
 
     // MARK: - Dry-Run Preview (Stable Releases Only) & Golden Setup Profile
@@ -5269,6 +5568,9 @@ struct CenteredWrapLayout: Layout {
 struct DashboardView: View {
     @ObservedObject var vm: UpdaterViewModel
     @FocusState private var isSearchFocused: Bool
+    @State private var showBatteryPopover: Bool = false
+    @State private var auditExportJSON: Bool = true
+    @State private var auditExportCSV: Bool = false
 
     private var headerBg: Color {
         vm.isNightMode
@@ -5656,8 +5958,6 @@ struct DashboardView: View {
     private var updatesCubeFace: some View {
         let readyApps = vm.items.filter { vm.canAutoUpdate($0) }
         let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
-        let fallbackActionsUrl = "https://github.com/\(vm.currentSelfUpdateRepo())/actions"
-        let ghPage = vm.pendingReleasePage.isEmpty ? fallbackActionsUrl : vm.pendingReleasePage
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -5715,61 +6015,14 @@ struct DashboardView: View {
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
                     .help("Allow Xguard in Privacy & Security → App Management to unlock 0-prompt updates & rollback")
 
-                    Button("Open GitHub") {
-                        if let u = URL(string: ghPage) { NSWorkspace.shared.open(u) }
+                    Button {
+                        vm.showCubeFace(.audit)
+                    } label: {
+                        Label("Audit", systemImage: "doc.text.magnifyingglass")
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
-
-                    Button {
-                        vm.exportSecurityAudit(asCSV: false)
-                    } label: {
-                        Label("Export JSON", systemImage: "doc.badge.arrow.up")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                    .help("Save timestamped security & patch compliance audit as JSON")
-
-                    Button {
-                        vm.exportSecurityAudit(asCSV: true)
-                    } label: {
-                        Label("Export CSV", systemImage: "tablecells")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                    .help("Save security & patch compliance audit as CSV spreadsheet")
+                    .help("Rotate to Security Audit Export (JSON / CSV)")
                 }
-
-                CenteredWrapLayout(spacing: 12, lineSpacing: 8) {
-                    Toggle(isOn: Binding(
-                        get: { vm.pauseOnBatteryOrHotspot },
-                        set: { vm.setPauseOnBatteryOrHotspot($0) }
-                    )) {
-                        Text("Pause on Battery / Hotspot")
-                            .font(.subheadline.weight(.medium))
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .help("Travel Mode: pause scheduled & batch updates on MacBook battery or iPhone hotspot")
-
-                    Toggle(isOn: Binding(
-                        get: { vm.quietHoursEnabled },
-                        set: { vm.setQuietHoursEnabled($0) }
-                    )) {
-                        Text("Quiet Hours (\(vm.quietStartHour):00–\(vm.quietEndHour):00)")
-                            .font(.subheadline.weight(.medium))
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .help("Defer automatic background updates overnight during quiet hours")
-
-                    if let pauseReason = vm.travelModePauseReason {
-                        Text("Active: \(pauseReason)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.orange)
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
 
                 VStack(alignment: .leading, spacing: 8) {
                     CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
@@ -5914,6 +6167,196 @@ struct DashboardView: View {
             }
             .padding(20)
         }
+    }
+
+    private var auditCubeFace: some View {
+        let exportTitle: String = {
+            if auditExportJSON && auditExportCSV { return "Export JSON + CSV…" }
+            if auditExportJSON { return "Export JSON…" }
+            if auditExportCSV { return "Export CSV…" }
+            return "Select a Format"
+        }()
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
+                    Button {
+                        vm.showCubeFace(.updates)
+                    } label: {
+                        Label("Updates", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    Button {
+                        vm.showCubeFace(.main)
+                    } label: {
+                        Label("Apps", systemImage: "square.grid.2x2")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Security & Patch Audit Export")
+                            .font(.headline)
+                        Text("Choose JSON, CSV, or both formats to export a timestamped compliance snapshot.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Export Formats")
+                        .font(.subheadline.weight(.semibold))
+
+                    Toggle(isOn: $auditExportJSON) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("JSON Report (.json)")
+                                .font(.subheadline.weight(.medium))
+                            Text("Full structured snapshot: macOS security posture, pinned Apple Team IDs, CVE audit checks & app inventory.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider()
+
+                    Toggle(isOn: $auditExportCSV) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("CSV Spreadsheet (.csv)")
+                                .font(.subheadline.weight(.medium))
+                            Text("Spreadsheet-ready rows for Numbers, Excel, or compliance tickets.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+
+                    Divider()
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Included in Snapshot")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.secondary)
+                            Text("6 macOS posture checks · \(vm.selfUpdateRows.count) audit checks · \(vm.items.count) apps")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            vm.exportSecurityAuditFormats(includeJSON: auditExportJSON, includeCSV: auditExportCSV)
+                        } label: {
+                            Label(exportTitle, systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                        .disabled(!auditExportJSON && !auditExportCSV)
+                    }
+
+                    if let note = vm.auditStatusNote {
+                        Text(note)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+            }
+            .padding(20)
+        }
+    }
+
+    private var myMacCubeFace: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
+                    Button {
+                        vm.showCubeFace(.main)
+                    } label: {
+                        Label("Apps", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(vm.macSpecs?.modelTitle ?? "About My Mac")
+                            .font(.headline)
+                        Text(vm.macSpecs?.chipSummary ?? "Collecting hardware & software specifications...")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        vm.loadMacSpecs()
+                    } label: {
+                        Label(vm.isLoadingMacSpecs ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingMacSpecs)
+
+                    Button {
+                        vm.copyMacSpecsToClipboard()
+                    } label: {
+                        Label("Copy Specs", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                    .disabled(vm.macSpecs == nil)
+                }
+
+                if vm.isLoadingMacSpecs && vm.macSpecs == nil {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Inspecting Mac hardware, displays, storage, and macOS environment...")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 36)
+                } else if let specs = vm.macSpecs {
+                    VStack(alignment: .leading, spacing: 12) {
+                        macSpecSectionCard(title: "Hardware Specifications", systemImage: specs.isPortableMac ? "laptopcomputer" : "desktopcomputer", rows: specs.hardwareRows)
+                        macSpecSectionCard(title: "Software & Security Environment", systemImage: "gearshape.fill", rows: specs.softwareRows)
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    @ViewBuilder
+    private func macSpecSectionCard(title: String, systemImage: String, rows: [MacSpecRow]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .foregroundStyle(Color.accentColor)
+                Text(title)
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+
+            ForEach(Array(rows.enumerated()), id: \.element.id) { idx, row in
+                HStack(alignment: .top, spacing: 12) {
+                    Text(row.label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 140, alignment: .leading)
+                    Text(row.value)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                if idx < rows.count - 1 {
+                    Rectangle().fill(dividerColor.opacity(0.5)).frame(height: 1)
+                }
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
     }
 
     private var aboutCubeFace: some View {
@@ -6097,43 +6540,6 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
-    private func snapshotsHeaderBar(deletableCount: Int) -> some View {
-        CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
-            Button {
-                vm.showCubeFace(.main)
-            } label: {
-                Label("Apps", systemImage: "chevron.left")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("APFS Local Snapshots")
-                    .font(.headline)
-                Text(vm.apfsStatusNote ?? "Inspect and reclaim disk space from local Time Machine & APFS snapshots.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            Button {
-                vm.loadApfsSnapshots()
-            } label: {
-                Label(vm.isLoadingSnapshots ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-            .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot)
-
-            Button {
-                confirmDeleteAllSnapshots(count: deletableCount)
-            } label: {
-                Label(vm.isDeletingSnapshot ? "Deleting..." : "Delete All (\(deletableCount))", systemImage: "trash")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-            .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot || deletableCount == 0)
-        }
-    }
-
-    @ViewBuilder
     private func snapshotRowView(_ snap: ApfsSnapshotItem) -> some View {
         HStack(spacing: 12) {
             Image(systemName: snap.isProtectedOS ? "lock.shield.fill" : "clock.arrow.circlepath")
@@ -6175,54 +6581,6 @@ struct DashboardView: View {
         .padding(.vertical, 10)
     }
 
-    private var snapshotsCubeFace: some View {
-        let deletableCount = vm.apfsSnapshots.filter { !$0.isProtectedOS }.count
-
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                snapshotsHeaderBar(deletableCount: deletableCount)
-
-                if vm.isLoadingSnapshots && vm.apfsSnapshots.isEmpty {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Listing APFS snapshots on / and /System/Volumes/Data...")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 36)
-                } else if vm.apfsSnapshots.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "internaldrive")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.secondary)
-                        Text("No APFS Local Snapshots Found")
-                            .font(.headline)
-                        Text("Your APFS volumes currently have zero local snapshots consuming space.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(28)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(vm.apfsSnapshots) { snap in
-                            snapshotRowView(snap)
-                            if snap.id != vm.apfsSnapshots.last?.id {
-                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
-                            }
-                        }
-                    }
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
-                }
-            }
-            .padding(20)
-        }
-    }
-
     private func confirmRestoreBackup(_ backup: BackupBundleItem) {
         let confirm = NSAlert()
         confirm.alertStyle = .informational
@@ -6261,46 +6619,76 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var backupsHeaderBar: some View {
-        CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
-            Button {
-                vm.showCubeFace(.main)
-            } label: {
-                Label("Apps", systemImage: "chevron.left")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+        let deletableCount = vm.apfsSnapshots.filter { !$0.isProtectedOS }.count
+        VStack(alignment: .leading, spacing: 10) {
+            CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
+                Button {
+                    vm.showCubeFace(.main)
+                } label: {
+                    Label("Apps", systemImage: "chevron.left")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("App Rollback Backups")
-                    .font(.headline)
-                Text(vm.backupStatusNote ?? "Restore a previous .app version from ~/.config/sequoiaguard/backups or reclaim space.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(vm.backupsSubTab == .rollbacks ? "App Rollback Backups" : "APFS Local Snapshots")
+                        .font(.headline)
+                    Text(vm.backupsSubTab == .rollbacks
+                        ? (vm.backupStatusNote ?? "Restore a previous .app version from ~/.config/sequoiaguard/backups or reclaim space.")
+                        : (vm.apfsStatusNote ?? "Inspect and reclaim disk space from local Time Machine & APFS snapshots."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                if vm.backupsSubTab == .rollbacks {
+                    Button {
+                        vm.toggleAutoPruneBackups()
+                    } label: {
+                        Label(vm.autoPruneBackups ? "Auto-Keep 2: ON" : "Auto-Keep 2: OFF", systemImage: "tray.2")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: vm.autoPruneBackups ? .lightGreen : .neutralGrey, isNightMode: vm.isNightMode))
+                    .help("Automatically keep only the newest 2 backups per app to save SSD space")
+
+                    Button {
+                        vm.loadBackups()
+                    } label: {
+                        Label(vm.isLoadingBackups ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingBackups || vm.isRestoringBackup)
+
+                    Button {
+                        confirmDeleteAllBackups(count: vm.backupItems.count)
+                    } label: {
+                        Label("Clean All (\(vm.backupItems.count))", systemImage: "trash")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingBackups || vm.isRestoringBackup || vm.backupItems.isEmpty)
+                } else {
+                    Button {
+                        vm.loadApfsSnapshots()
+                    } label: {
+                        Label(vm.isLoadingSnapshots ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot)
+
+                    Button {
+                        confirmDeleteAllSnapshots(count: deletableCount)
+                    } label: {
+                        Label(vm.isDeletingSnapshot ? "Deleting..." : "Delete All (\(deletableCount))", systemImage: "trash")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot || deletableCount == 0)
+                }
             }
 
-            Button {
-                vm.toggleAutoPruneBackups()
-            } label: {
-                Label(vm.autoPruneBackups ? "Auto-Keep 2: ON" : "Auto-Keep 2: OFF", systemImage: "tray.2")
+            Picker("Backup View", selection: $vm.backupsSubTab) {
+                Text("App Rollbacks (\(vm.backupItems.count))").tag(BackupsSubTab.rollbacks)
+                Text("APFS Snapshots (\(vm.apfsSnapshots.count))").tag(BackupsSubTab.snapshots)
             }
-            .buttonStyle(SoftActionButtonStyle(tone: vm.autoPruneBackups ? .lightGreen : .neutralGrey, isNightMode: vm.isNightMode))
-            .help("Automatically keep only the newest 2 backups per app to save SSD space")
-
-            Button {
-                vm.loadBackups()
-            } label: {
-                Label(vm.isLoadingBackups ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-            .disabled(vm.isLoadingBackups || vm.isRestoringBackup)
-
-            Button {
-                confirmDeleteAllBackups(count: vm.backupItems.count)
-            } label: {
-                Label("Clean All (\(vm.backupItems.count))", systemImage: "trash")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-            .disabled(vm.isLoadingBackups || vm.isRestoringBackup || vm.backupItems.isEmpty)
+            .pickerStyle(.segmented)
+            .labelsHidden()
         }
     }
 
@@ -6348,42 +6736,81 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 14) {
                 backupsHeaderBar
 
-                if vm.isLoadingBackups && vm.backupItems.isEmpty {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Scanning saved backups in ~/.config/sequoiaguard/backups...")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 36)
-                } else if vm.backupItems.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "clock.arrow.2.circlepath")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.secondary)
-                        Text("No App Backups Yet")
-                            .font(.headline)
-                        Text("Whenever Xguard updates a .app bundle, the previous version is automatically archived here for 1-click rollback.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(28)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(vm.backupItems) { backup in
-                            backupRowView(backup)
-                            if backup.id != vm.backupItems.last?.id {
-                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+                if vm.backupsSubTab == .rollbacks {
+                    if vm.isLoadingBackups && vm.backupItems.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Scanning saved backups in ~/.config/sequoiaguard/backups...")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 36)
+                    } else if vm.backupItems.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "clock.arrow.2.circlepath")
+                                .font(.system(size: 32))
+                                .foregroundStyle(.secondary)
+                            Text("No App Backups Yet")
+                                .font(.headline)
+                            Text("Whenever Xguard updates a .app bundle, the previous version is automatically archived here for 1-click rollback.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(28)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(vm.backupItems) { backup in
+                                backupRowView(backup)
+                                if backup.id != vm.backupItems.last?.id {
+                                    Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+                                }
                             }
                         }
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
                     }
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                } else {
+                    if vm.isLoadingSnapshots && vm.apfsSnapshots.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Listing APFS snapshots on / and /System/Volumes/Data...")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 36)
+                    } else if vm.apfsSnapshots.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "internaldrive")
+                                .font(.system(size: 32))
+                                .foregroundStyle(.secondary)
+                            Text("No APFS Local Snapshots Found")
+                                .font(.headline)
+                            Text("Your APFS volumes currently have zero local snapshots consuming space.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(28)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(vm.apfsSnapshots) { snap in
+                                snapshotRowView(snap)
+                                if snap.id != vm.apfsSnapshots.last?.id {
+                                    Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+                                }
+                            }
+                        }
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                    }
                 }
             }
             .padding(20)
@@ -6557,16 +6984,28 @@ struct DashboardView: View {
     private var dashboardHeroHeader: some View {
         if vm.isCompactHeader {
             HStack(spacing: 8) {
-                if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
-                   let headerIcon = NSImage(contentsOfFile: iconPath) {
-                    Image(nsImage: headerIcon)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 24, height: 24)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Button {
+                    vm.showCubeFace(.about, toggleIfSame: true)
+                } label: {
+                    HStack(spacing: 7) {
+                        if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
+                           let headerIcon = NSImage(contentsOfFile: iconPath) {
+                            Image(nsImage: headerIcon)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 24, height: 24)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        Text("Xguard")
+                            .font(.headline.bold())
+                        Image(systemName: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(vm.activeCubeFace == .about ? Color.accentColor : .secondary)
+                    }
                 }
-                Text("Xguard")
-                    .font(.headline.bold())
+                .buttonStyle(.plain)
+                .help("About Xguard")
+
                 Text("·")
                     .foregroundStyle(.secondary)
                 Text(vm.statusMessage)
@@ -6582,19 +7021,38 @@ struct DashboardView: View {
                 VStack(spacing: 5) {
                     if let iconPath = Bundle.main.path(forResource: "AppPreviewIcon", ofType: "png"),
                        let headerIcon = NSImage(contentsOfFile: iconPath) {
-                        Image(nsImage: headerIcon)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 68, height: 56)
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.16), lineWidth: 1)
-                            )
-                            .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+                        Button {
+                            vm.showCubeFace(.about, toggleIfSame: true)
+                        } label: {
+                            Image(nsImage: headerIcon)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 68, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .stroke(vm.activeCubeFace == .about ? Color.accentColor : Color.primary.opacity(0.16), lineWidth: vm.activeCubeFace == .about ? 1.5 : 1)
+                                )
+                                .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Rotate to About Xguard")
                     }
-                    Text("Xguard")
-                        .font(.title2.bold())
+                    HStack(spacing: 6) {
+                        Text("Xguard")
+                            .font(.title2.bold())
+                        Button {
+                            vm.showCubeFace(.about, toggleIfSame: true)
+                        } label: {
+                            Label("About", systemImage: "info.circle")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(SoftActionButtonStyle(
+                            tone: vm.activeCubeFace == .about ? .lightBlue : .neutralGrey,
+                            isNightMode: vm.isNightMode
+                        ))
+                        .help("Rotate to About Xguard")
+                    }
                     Text(vm.statusMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -6670,18 +7128,7 @@ struct DashboardView: View {
                 tone: vm.activeCubeFace == .backups ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to App Rollback Backups (~/.config/sequoiaguard/backups)")
-
-            Button {
-                vm.showCubeFace(.snapshots, toggleIfSame: true)
-            } label: {
-                Label("APFS", systemImage: "internaldrive")
-            }
-            .buttonStyle(SoftActionButtonStyle(
-                tone: vm.activeCubeFace == .snapshots ? .lightBlue : .neutralGrey,
-                isNightMode: vm.isNightMode
-            ))
-            .help("Rotate to APFS Local Snapshots & clean up space")
+            .help("Rotate to App Rollback Backups & APFS Local Snapshots")
 
             Button {
                 vm.showCubeFace(.agents, toggleIfSame: true)
@@ -6700,21 +7147,42 @@ struct DashboardView: View {
                 Label(vm.pendingReleaseVer != nil ? "Update!" : "Updates", systemImage: "shield.lefthalf.filled")
             }
             .buttonStyle(SoftActionButtonStyle(
-                tone: vm.activeCubeFace == .updates || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
+                tone: vm.activeCubeFace == .updates || vm.activeCubeFace == .audit || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to Xguard Updates & CVE Audit (⌘U)")
+            .help("Rotate to Xguard Updates, Audit Export & Golden Profile (⌘U)")
 
             Button {
-                vm.showCubeFace(.about, toggleIfSame: true)
+                showBatteryPopover.toggle()
             } label: {
-                Label("About", systemImage: "info.circle")
+                Label(
+                    "Battery",
+                    systemImage: vm.travelModePauseReason != nil
+                        ? (vm.isWithinQuietHours() ? "moon.zzz.fill" : "battery.25")
+                        : "battery.100.bolt"
+                )
             }
             .buttonStyle(SoftActionButtonStyle(
-                tone: vm.activeCubeFace == .about ? .lightBlue : .neutralGrey,
+                tone: vm.travelModePauseReason != nil
+                    ? .lightOrange
+                    : ((vm.pauseOnBatteryOrHotspot || vm.quietHoursEnabled) ? .lightGreen : .neutralGrey),
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to About Xguard")
+            .help("Travel Mode (Battery / Hotspot Pause) & Quiet Hours schedule")
+            .popover(isPresented: $showBatteryPopover, arrowEdge: .bottom) {
+                batterySchedulePopover
+            }
+
+            Button {
+                vm.showCubeFace(.myMac, toggleIfSame: true)
+            } label: {
+                Label("My Mac", systemImage: vm.macSpecs?.isPortableMac == true ? "laptopcomputer" : "desktopcomputer")
+            }
+            .buttonStyle(SoftActionButtonStyle(
+                tone: vm.activeCubeFace == .myMac ? .lightBlue : .neutralGrey,
+                isNightMode: vm.isNightMode
+            ))
+            .help("Rotate to About My Mac (Hardware & Software Specifications)")
 
             Button {
                 vm.toggleNightMode()
@@ -6759,6 +7227,84 @@ struct DashboardView: View {
             .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
             .disabled(vm.isScanning || vm.isUpdating || !vm.items.contains(where: { vm.canAutoUpdate($0) }))
         }
+    }
+
+    @ViewBuilder
+    private var batterySchedulePopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: vm.travelModePauseReason != nil ? "pause.circle.fill" : "bolt.shield.fill")
+                    .foregroundStyle(vm.travelModePauseReason != nil ? Color.orange : Color.green)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Power & Schedule Guard")
+                        .font(.headline)
+                    Text(vm.travelModePauseReason != nil
+                        ? "Paused: \(vm.travelModePauseReason!)"
+                        : "\(vm.isOnBatteryPower ? "Battery Power" : "AC Power") · \(vm.isHotspotOrConstrained ? "Hotspot / Low-Data" : "Standard Network")")
+                        .font(.caption)
+                        .foregroundStyle(vm.travelModePauseReason != nil ? Color.orange : .secondary)
+                }
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(
+                get: { vm.pauseOnBatteryOrHotspot },
+                set: { vm.setPauseOnBatteryOrHotspot($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pause on Battery / Hotspot")
+                        .font(.subheadline.weight(.medium))
+                    Text("Defer scheduled & batch updates on MacBook battery or iPhone hotspot.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Toggle(isOn: Binding(
+                get: { vm.quietHoursEnabled },
+                set: { vm.setQuietHoursEnabled($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Quiet Hours (\(vm.quietStartHour):00–\(vm.quietEndHour):00)")
+                        .font(.subheadline.weight(.medium))
+                    Text("Avoid automatic updates during overnight quiet hours.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if vm.quietHoursEnabled {
+                HStack(spacing: 12) {
+                    Picker("From", selection: Binding(
+                        get: { vm.quietStartHour },
+                        set: { vm.setQuietStartHour($0) }
+                    )) {
+                        ForEach(0..<24, id: \.self) { h in
+                            Text(String(format: "%02d:00", h)).tag(h)
+                        }
+                    }
+                    .frame(width: 118)
+
+                    Picker("To", selection: Binding(
+                        get: { vm.quietEndHour },
+                        set: { vm.setQuietEndHour($0) }
+                    )) {
+                        ForEach(0..<24, id: \.self) { h in
+                            Text(String(format: "%02d:00", h)).tag(h)
+                        }
+                    }
+                    .frame(width: 105)
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
     }
 
     @ViewBuilder
@@ -6820,12 +7366,6 @@ struct DashboardView: View {
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .main)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
-                    } else if vm.activeCubeFace == .snapshots {
-                        snapshotsCubeFace
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .background(bodyBg)
-                            .allowsHitTesting(vm.activeCubeFace == .snapshots)
-                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else if vm.activeCubeFace == .backups {
                         backupsCubeFace
                             .frame(width: geo.size.width, height: geo.size.height)
@@ -6843,6 +7383,18 @@ struct DashboardView: View {
                             .frame(width: geo.size.width, height: geo.size.height)
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .updates)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else if vm.activeCubeFace == .audit {
+                        auditCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .audit)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else if vm.activeCubeFace == .myMac {
+                        myMacCubeFace
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .myMac)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else {
                         aboutCubeFace
@@ -8162,15 +8714,8 @@ cat <<'EOF_PLIST' > "$APP_DIR/Contents/Resources/$BUNDLE_ID.plist"
       <string>/Users/YOUR_USERNAME/.local/bin/sequoia-autoupdate.sh</string>
     </array>
 
-    <key>StartCalendarInterval</key>
-    <dict>
-      <key>Weekday</key>
-      <integer>0</integer>
-      <key>Hour</key>
-      <integer>3</integer>
-      <key>Minute</key>
-      <integer>15</integer>
-    </dict>
+    <key>RunAtLoad</key>
+    <true/>
 
     <key>ProcessType</key>
     <string>Background</string>
@@ -8221,6 +8766,12 @@ chown -R "$CONSOLE_USER":staff "$USER_HOME/.local/bin/sequoia-autoupdate.sh" "$U
 
 launchctl bootout "gui/$USER_UID/com.sequoia.depguard" 2>/dev/null || true
 launchctl bootstrap "gui/$USER_UID" "$USER_HOME/Library/LaunchAgents/com.sequoia.depguard.plist"
+
+# Pin Xguard.app to the active user's Dock if not already present (idempotent)
+if ! sudo -u "$CONSOLE_USER" defaults read com.apple.dock persistent-apps 2>/dev/null | grep -qi "Xguard.app"; then
+  sudo -u "$CONSOLE_USER" defaults write com.apple.dock persistent-apps -array-add '<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>/Applications/Xguard.app</string><key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>' >/dev/null 2>&1 || true
+  sudo -u "$CONSOLE_USER" killall Dock >/dev/null 2>&1 || true
+fi
 exit 0
 EOF_POST
 chmod +x "$PKG_SCRIPTS/postinstall"
