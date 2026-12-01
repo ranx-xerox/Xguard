@@ -39,7 +39,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Compute release version
         run: |
@@ -73,7 +73,7 @@ jobs:
           echo "$ARCHS" | grep -qw "x86_64"
 
       - name: Upload Xguard-Universal.pkg & SHA-256 Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Xguard-Universal-macOS
           path: dist-artifacts/
