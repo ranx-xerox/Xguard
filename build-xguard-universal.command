@@ -6467,7 +6467,7 @@ struct DashboardView: View {
             Spacer()
 
             Button("Reveal") {
-                NSWorkspace.shared.activateFileSelecting([URL(fileURLWithPath: agent.plistPath)])
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: agent.plistPath)])
             }
             .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
             .help("Reveal \(agent.plistPath) in Finder")
