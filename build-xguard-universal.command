@@ -541,6 +541,19 @@ struct LaunchAgentEntry: Identifiable {
     let requiresAdmin: Bool
 }
 
+struct StartupAppItem: Identifiable {
+    let id: String
+    let name: String
+    let subtitle: String
+    let kindLabel: String
+    let appIconPath: String?
+    let isLoginItem: Bool
+    let loginAppPath: String?
+    let plistPath: String?
+    let agentLabel: String?
+    let isEnabled: Bool
+}
+
 struct AppSecurityXRayReport: Identifiable {
     let id: String
     let item: DepItem
@@ -672,6 +685,10 @@ final class UpdaterViewModel: ObservableObject {
     @Published var profileStatusNote: String? = nil
     @Published var macSpecs: MacSpecsReport? = nil
     @Published var isLoadingMacSpecs: Bool = false
+    @Published var startupApps: [StartupAppItem] = []
+    @Published var isLoadingStartupApps: Bool = false
+    @Published var activeStartupId: String? = nil
+    @Published var startupStatusNote: String? = nil
     @Published var auditStatusNote: String? = nil
 
     private let includeHomebrew = false
@@ -682,6 +699,7 @@ final class UpdaterViewModel: ObservableObject {
     private let sortOutdatedFirstStorageKey = "XguardSortOutdatedFirst"
     private let appMgmtPromptDoneKey = "XguardAppManagementPromptDone"
     private let pinnedTeamsStorageKey = "XguardPinnedTeamIDs"
+    private let disabledLoginItemsKey = "XguardDisabledLoginItemsV1"
     private let autoPruneBackupsStorageKey = "XguardAutoPruneBackups"
     private let pauseBatteryHotspotStorageKey = "XguardPauseBatteryHotspot"
     private let quietHoursEnabledStorageKey = "XguardQuietHoursEnabled"
@@ -907,8 +925,9 @@ final class UpdaterViewModel: ObservableObject {
                     if !self.isLoadingSnapshots { self.loadApfsSnapshots() }
                 } else if face == .agents && !self.isLoadingAgents {
                     self.loadLaunchAgents()
-                } else if face == .myMac && self.macSpecs == nil && !self.isLoadingMacSpecs {
-                    self.loadMacSpecs()
+                } else if face == .myMac {
+                    if self.macSpecs == nil && !self.isLoadingMacSpecs { self.loadMacSpecs() }
+                    if !self.isLoadingStartupApps { self.loadStartupApps() }
                 }
             }
         }
@@ -4364,6 +4383,240 @@ final class UpdaterViewModel: ObservableObject {
         statusMessage = "Copied Mac hardware & software specs to clipboard."
     }
 
+    // MARK: - Startup Apps (Login Items + User RunAtLoad LaunchAgents)
+    private func loadDisabledLoginItemsCache() -> [[String: String]] {
+        (UserDefaults.standard.array(forKey: disabledLoginItemsKey) as? [[String: String]]) ?? []
+    }
+
+    private func saveDisabledLoginItemsCache(_ entries: [[String: String]]) {
+        UserDefaults.standard.set(entries, forKey: disabledLoginItemsKey)
+    }
+
+    func loadStartupApps() {
+        guard !isLoadingStartupApps else { return }
+        isLoadingStartupApps = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            var result: [StartupAppItem] = []
+            var automationNote: String? = nil
+
+            // 1) Classic user Login Items via System Events
+            let scriptLines = [
+                "tell application \"System Events\"",
+                "set outList to {}",
+                "repeat with li in every login item",
+                "set itemName to \"\"",
+                "set itemPath to \"\"",
+                "try",
+                "set itemName to (name of li) as text",
+                "end try",
+                "try",
+                "set itemPath to (path of li) as text",
+                "end try",
+                "set end of outList to (itemName & tab & itemPath)",
+                "end repeat",
+                "set AppleScript's text item delimiters to linefeed",
+                "return outList as text",
+                "end tell"
+            ]
+            let osaCmd = "/usr/bin/osascript " + scriptLines.map { "-e " + self.shellEscape($0) }.joined(separator: " ") + " 2>&1"
+            let liRes = self.runShell(osaCmd)
+            var activeLoginNames: Set<String> = []
+            if liRes.status == 0 {
+                for rawLine in liRes.stdout.components(separatedBy: .newlines) {
+                    let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty { continue }
+                    let parts = trimmed.components(separatedBy: "\t")
+                    let rawName = (parts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawPath = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                    if rawName.isEmpty { continue }
+                    activeLoginNames.insert(rawName.lowercased())
+
+                    let appPath = (!rawPath.isEmpty && fm.fileExists(atPath: rawPath)) ? rawPath : nil
+                    let shortPath = rawPath.isEmpty ? "macOS Login Item" : rawPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+                    result.append(StartupAppItem(
+                        id: "login:\(rawName.lowercased())",
+                        name: rawName,
+                        subtitle: "Login Item · \(shortPath)",
+                        kindLabel: "Login Item",
+                        appIconPath: appPath,
+                        isLoginItem: true,
+                        loginAppPath: rawPath.isEmpty ? nil : rawPath,
+                        plistPath: nil,
+                        agentLabel: nil,
+                        isEnabled: true
+                    ))
+                }
+            } else if liRes.stdout.contains("-1743") || liRes.stdout.lowercased().contains("not authorized") {
+                automationNote = "Allow Xguard under Privacy & Security → Automation to manage Login Items, or use Startup Settings…."
+            }
+
+            // Merge previously toggled-off Login Items so they stay toggleable back ON
+            let cachedDisabled = self.loadDisabledLoginItemsCache()
+            let remainingCache = cachedDisabled.filter { entry in
+                let name = (entry["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return !name.isEmpty && !activeLoginNames.contains(name.lowercased())
+            }
+            if remainingCache.count != cachedDisabled.count {
+                self.saveDisabledLoginItemsCache(remainingCache)
+            }
+            for entry in remainingCache {
+                let name = entry["name"] ?? ""
+                let path = entry["path"] ?? ""
+                let appPath = (!path.isEmpty && fm.fileExists(atPath: path)) ? path : nil
+                let shortPath = path.isEmpty ? "Disabled Login Item" : path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+                result.append(StartupAppItem(
+                    id: "login:\(name.lowercased())",
+                    name: name,
+                    subtitle: "Login Item · \(shortPath)",
+                    kindLabel: "Login Item",
+                    appIconPath: appPath,
+                    isLoginItem: true,
+                    loginAppPath: path.isEmpty ? nil : path,
+                    plistPath: nil,
+                    agentLabel: nil,
+                    isEnabled: false
+                ))
+            }
+
+            // 2) User LaunchAgents marked RunAtLoad (~/Library/LaunchAgents — 0 admin prompts)
+            let userAgentsDir = self.homePath("Library/LaunchAgents")
+            let listRes = self.runShell("/bin/launchctl list 2>/dev/null || true")
+            var activeLabels: Set<String> = []
+            for line in listRes.stdout.components(separatedBy: .newlines) {
+                let cols = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+                if let last = cols.last { activeLabels.insert(String(last)) }
+            }
+            let disabledGuiOut = self.runShell("/bin/launchctl print-disabled gui/\(getuid()) 2>/dev/null || true").stdout
+
+            if fm.fileExists(atPath: userAgentsDir),
+               let files = try? fm.contentsOfDirectory(atPath: userAgentsDir) {
+                for f in files where f.hasSuffix(".plist") {
+                    let fullPath = userAgentsDir + "/" + f
+                    guard let dict = self.readRawPlistDict(atPath: fullPath) else { continue }
+                    let label = (dict["Label"] as? String) ?? String(f.dropLast(6))
+                    if label.hasPrefix("com.apple.") || label == "com.sequoia.depguard" { continue }
+                    let runAtLoad = (dict["RunAtLoad"] as? Bool) ?? false
+                    if !runAtLoad { continue }
+
+                    var progPath = dict["Program"] as? String
+                    if (progPath == nil || progPath!.isEmpty), let args = dict["ProgramArguments"] as? [String], let first = args.first {
+                        progPath = first
+                    }
+                    var appBundlePath: String? = nil
+                    var displayName = label
+                    if let p = progPath, !p.isEmpty {
+                        if let appIdx = p.range(of: ".app/") {
+                            let bundleStr = String(String(p[..<appIdx.upperBound]).dropLast())
+                            if fm.fileExists(atPath: bundleStr) {
+                                appBundlePath = bundleStr
+                                displayName = URL(fileURLWithPath: bundleStr).deletingPathExtension().lastPathComponent
+                            }
+                        } else if p.hasSuffix(".app"), fm.fileExists(atPath: p) {
+                            appBundlePath = p
+                            displayName = URL(fileURLWithPath: p).deletingPathExtension().lastPathComponent
+                        } else {
+                            displayName = URL(fileURLWithPath: p).lastPathComponent
+                        }
+                    }
+
+                    let plistDisabled = (dict["Disabled"] as? Bool) ?? false
+                    let printDisabled = disabledGuiOut.contains("\"\(label)\" => disabled") || disabledGuiOut.contains("\"\(label)\" => true")
+                    let isEnabled = activeLabels.contains(label) || (!plistDisabled && !printDisabled)
+
+                    result.append(StartupAppItem(
+                        id: "agent:\(fullPath)",
+                        name: displayName,
+                        subtitle: "User Agent · \(label)",
+                        kindLabel: "Agent",
+                        appIconPath: appBundlePath,
+                        isLoginItem: false,
+                        loginAppPath: nil,
+                        plistPath: fullPath,
+                        agentLabel: label,
+                        isEnabled: isEnabled
+                    ))
+                }
+            }
+
+            result.sort { a, b in
+                if a.isLoginItem != b.isLoginItem { return a.isLoginItem && !b.isLoginItem }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+
+            DispatchQueue.main.async {
+                self.startupApps = result
+                self.isLoadingStartupApps = false
+                if let note = automationNote {
+                    self.startupStatusNote = note
+                } else {
+                    let activeCount = result.filter { $0.isEnabled }.count
+                    self.startupStatusNote = result.isEmpty
+                        ? "No user Login Items or RunAtLoad agents found."
+                        : "\(activeCount) active startup item(s) of \(result.count) listed."
+                }
+            }
+        }
+    }
+
+    func toggleStartupApp(_ item: StartupAppItem, enabled: Bool) {
+        guard activeStartupId == nil, enabled != item.isEnabled else { return }
+        activeStartupId = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var note = ""
+            if item.isLoginItem {
+                if !enabled {
+                    let safeName = item.name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                    let asLine = "tell application \"System Events\" to delete every login item whose name is \"\(safeName)\""
+                    let res = self.runShell("/usr/bin/osascript -e " + self.shellEscape(asLine) + " 2>&1")
+                    if res.status == 0 {
+                        var cache = self.loadDisabledLoginItemsCache()
+                        cache.removeAll { ($0["name"] ?? "").lowercased() == item.name.lowercased() }
+                        cache.append(["name": item.name, "path": item.loginAppPath ?? ""])
+                        self.saveDisabledLoginItemsCache(cache)
+                        note = "Disabled \(item.name) at login."
+                    } else {
+                        note = "Could not disable \(item.name) (check Automation permissions)."
+                    }
+                } else {
+                    let candidatePath = item.loginAppPath ?? "/Applications/\(item.name).app"
+                    if !candidatePath.isEmpty, FileManager.default.fileExists(atPath: candidatePath) {
+                        let safePath = candidatePath.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                        let asLine = "tell application \"System Events\" to make login item at end with properties {path:\"\(safePath)\", hidden:false}"
+                        let res = self.runShell("/usr/bin/osascript -e " + self.shellEscape(asLine) + " 2>&1")
+                        if res.status == 0 {
+                            var cache = self.loadDisabledLoginItemsCache()
+                            cache.removeAll { ($0["name"] ?? "").lowercased() == item.name.lowercased() }
+                            self.saveDisabledLoginItemsCache(cache)
+                            note = "Re-enabled \(item.name) at login."
+                        } else {
+                            note = "Could not enable \(item.name)."
+                        }
+                    } else {
+                        note = "App path missing for \(item.name) — add it in Startup Settings…."
+                    }
+                }
+            } else if let plistPath = item.plistPath, let label = item.agentLabel {
+                let uid = getuid()
+                let cmd = enabled
+                    ? "/bin/launchctl enable gui/\(uid)/" + self.shellEscape(label) + " ; /bin/launchctl bootstrap gui/\(uid) " + self.shellEscape(plistPath) + " 2>/dev/null || true"
+                    : "/bin/launchctl disable gui/\(uid)/" + self.shellEscape(label) + " ; /bin/launchctl bootout gui/\(uid) " + self.shellEscape(plistPath) + " 2>/dev/null || true"
+                let res = self.runShell(cmd)
+                note = res.status == 0
+                    ? "\(enabled ? "Enabled" : "Disabled") startup agent \(item.name)."
+                    : "Could not change startup agent \(item.name)."
+            }
+
+            DispatchQueue.main.async {
+                self.activeStartupId = nil
+                if !note.isEmpty { self.startupStatusNote = note }
+                self.loadStartupApps()
+            }
+        }
+    }
+
     // MARK: - Dry-Run Preview (Stable Releases Only) & Golden Setup Profile
     private func fetchHeadContentLength(urlString: String) -> Int64 {
         guard let url = URL(string: urlString), url.scheme == "https" else { return 0 }
@@ -4993,6 +5246,7 @@ struct SoftActionButtonStyle: ButtonStyle {
         var body: some View {
             label
                 .font(.system(size: 12, weight: .semibold))
+                .frame(minHeight: 16)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .foregroundStyle(colors.fg)
@@ -6321,6 +6575,145 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
+    private var startupAppsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            CenteredWrapLayout(spacing: 8, lineSpacing: 6) {
+                HStack(spacing: 7) {
+                    Image(systemName: "power.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text("Startup Apps & Login Items (\(vm.startupApps.count))")
+                        .font(.subheadline.weight(.bold))
+                }
+
+                Button {
+                    vm.loadStartupApps()
+                } label: {
+                    Label(vm.isLoadingStartupApps ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .disabled(vm.isLoadingStartupApps || vm.activeStartupId != nil)
+                .help("Re-scan Login Items and user RunAtLoad agents")
+
+                Button("Startup Settings…") {
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+                        NSWorkspace.shared.open(u)
+                    }
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .help("Open macOS System Settings → General → Login Items & Extensions for Apple-protected SMAppService items")
+            }
+
+            Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+
+            if vm.isLoadingStartupApps && vm.startupApps.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Scanning Login Items & user startup agents...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            } else if vm.startupApps.isEmpty {
+                Text("No third-party Login Items or RunAtLoad user agents detected.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(vm.startupApps.enumerated()), id: \.element.id) { idx, entry in
+                        HStack(spacing: 10) {
+                            if let iconPath = entry.appIconPath {
+                                Image(nsImage: AppIconCache.shared.icon(forFile: iconPath))
+                                    .resizable()
+                                    .frame(width: 22, height: 22)
+                            } else {
+                                Image(systemName: entry.isLoginItem ? "app.badge.checkmark" : "bolt.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(entry.isEnabled ? Color.accentColor : Color.secondary)
+                                    .frame(width: 22, height: 22)
+                            }
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(entry.name)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(entry.isEnabled ? .primary : .secondary)
+                                    .lineLimit(1)
+                                Text(entry.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Toggle("", isOn: Binding(
+                                get: { entry.isEnabled },
+                                set: { vm.toggleStartupApp(entry, enabled: $0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(vm.activeStartupId != nil)
+                            .help(entry.isEnabled
+                                ? "Disable \(entry.name) from launching automatically at login"
+                                : "Re-enable \(entry.name) at login")
+                        }
+                        .padding(.vertical, 7)
+
+                        if idx < vm.startupApps.count - 1 {
+                            Rectangle().fill(dividerColor.opacity(0.55)).frame(height: 1)
+                        }
+                    }
+                }
+            }
+
+            if let note = vm.startupStatusNote {
+                Text(note)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var updateLogToggleCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "terminal.fill")
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Live Update Log")
+                        .font(.subheadline.weight(.bold))
+                    Text("Show live update, brew, and audit log drawer at the bottom of Xguard (⌘L).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { vm.showLog },
+                    set: { newVal in
+                        if newVal { vm.loadScheduledLogIfNeeded() }
+                        vm.showLog = newVal
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .help("Show or hide the live update output drawer at the bottom of Xguard")
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+    }
+
+    @ViewBuilder
     private func myMacCubeFace(width: CGFloat) -> some View {
         let splitColumns = (width >= 860)
         ScrollView {
@@ -6343,11 +6736,12 @@ struct DashboardView: View {
 
                     Button {
                         vm.loadMacSpecs()
+                        vm.loadStartupApps()
                     } label: {
-                        Label(vm.isLoadingMacSpecs ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                        Label((vm.isLoadingMacSpecs || vm.isLoadingStartupApps) ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                    .disabled(vm.isLoadingMacSpecs)
+                    .disabled(vm.isLoadingMacSpecs || vm.isLoadingStartupApps)
 
                     Button {
                         vm.copyMacSpecsToClipboard()
@@ -6367,8 +6761,12 @@ struct DashboardView: View {
                             .fill(dividerColor)
                             .frame(width: 1)
 
-                        goldenSetupProfileCard
-                            .frame(width: min(max(width * 0.38, 300), 410), alignment: .topLeading)
+                        VStack(alignment: .leading, spacing: 12) {
+                            startupAppsCard
+                            goldenSetupProfileCard
+                            updateLogToggleCard
+                        }
+                        .frame(width: min(max(width * 0.41, 310), 430), alignment: .topLeading)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 14) {
@@ -6376,7 +6774,12 @@ struct DashboardView: View {
                         Rectangle()
                             .fill(dividerColor)
                             .frame(height: 1)
+                        startupAppsCard
+                        Rectangle()
+                            .fill(dividerColor)
+                            .frame(height: 1)
                         goldenSetupProfileCard
+                        updateLogToggleCard
                     }
                 }
             }
@@ -6471,6 +6874,17 @@ struct DashboardView: View {
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 540)
 
+                    VStack(spacing: 4) {
+                        Text("“This app is dedicated to every cat, they know who they are”")
+                            .font(.subheadline.italic())
+                            .foregroundStyle(vm.isNightMode ? Color.white.opacity(0.90) : Color.primary.opacity(0.86))
+                        Text("Made with love by RanX")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, 2)
+
                     CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
                         Button("Repository: \(vm.currentSelfUpdateRepo())") {
                             if let u = URL(string: repoUrl) { NSWorkspace.shared.open(u) }
@@ -6481,21 +6895,6 @@ struct DashboardView: View {
                             (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-
-                        Button("Privacy & Security…") {
-                            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?General") {
-                                NSWorkspace.shared.open(u)
-                            }
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-
-                        Button("App Management…") {
-                            if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
-                                NSWorkspace.shared.open(u)
-                            }
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                        .help("Allow Xguard in Privacy & Security → App Management to unlock 0-prompt updates & rollback")
                     }
                     .padding(.top, 4)
 
@@ -6748,15 +7147,16 @@ struct DashboardView: View {
         .padding(.vertical, 10)
     }
 
-    private var backupsCubeFace: some View {
+    private func backupsCubeFace(width: CGFloat) -> some View {
         let deletableCount = vm.apfsSnapshots.filter { !$0.isProtectedOS }.count
+        let isNarrow = (width < 760)
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 backupsHeaderBar
 
                 // Section 1: App Rollback Backups
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 10) {
+                    let rollbackTitle = HStack(spacing: 10) {
                         Image(systemName: "clock.arrow.2.circlepath")
                             .foregroundStyle(Color.accentColor)
                         VStack(alignment: .leading, spacing: 1) {
@@ -6765,9 +7165,10 @@ struct DashboardView: View {
                             Text(vm.backupStatusNote ?? "Saved in ~/.config/sequoiaguard/backups · auto-keeping newest 2 per app")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
-                        Spacer()
+                    }
+                    let rollbackActions = HStack(spacing: 7) {
                         Button {
                             vm.toggleAutoPruneBackups()
                         } label: {
@@ -6791,6 +7192,21 @@ struct DashboardView: View {
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
                         .disabled(vm.isLoadingBackups || vm.isRestoringBackup || vm.backupItems.isEmpty)
+                    }
+
+                    Group {
+                        if isNarrow {
+                            VStack(alignment: .leading, spacing: 8) {
+                                rollbackTitle
+                                rollbackActions
+                            }
+                        } else {
+                            HStack(spacing: 10) {
+                                rollbackTitle
+                                Spacer(minLength: 8)
+                                rollbackActions
+                            }
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -6835,7 +7251,7 @@ struct DashboardView: View {
 
                 // Section 2: APFS Local Snapshots
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 10) {
+                    let apfsTitle = HStack(spacing: 10) {
                         Image(systemName: "internaldrive")
                             .foregroundStyle(Color.accentColor)
                         VStack(alignment: .leading, spacing: 1) {
@@ -6844,9 +7260,10 @@ struct DashboardView: View {
                             Text(vm.apfsStatusNote ?? "Local Time Machine & APFS snapshots on / and /System/Volumes/Data")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
-                        Spacer()
+                    }
+                    let apfsActions = HStack(spacing: 7) {
                         Button {
                             vm.loadApfsSnapshots()
                         } label: {
@@ -6862,6 +7279,21 @@ struct DashboardView: View {
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
                         .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot || deletableCount == 0)
+                    }
+
+                    Group {
+                        if isNarrow {
+                            VStack(alignment: .leading, spacing: 8) {
+                                apfsTitle
+                                apfsActions
+                            }
+                        } else {
+                            HStack(spacing: 10) {
+                                apfsTitle
+                                Spacer(minLength: 8)
+                                apfsActions
+                            }
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
@@ -7294,29 +7726,23 @@ struct DashboardView: View {
             Button {
                 vm.showCubeFace(.myMac, toggleIfSame: true)
             } label: {
-                Label("My Mac", systemImage: vm.macSpecs?.isPortableMac == true ? "laptopcomputer" : "desktopcomputer")
+                Image(systemName: vm.macSpecs?.isPortableMac == true ? "laptopcomputer" : "desktopcomputer")
+                    .accessibilityLabel("My Mac")
             }
             .buttonStyle(SoftActionButtonStyle(
                 tone: vm.activeCubeFace == .myMac ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to My Mac (Hardware/Software Specs & Golden Setup Profile)")
+            .help("My Mac — Hardware & Software Specs, Startup Apps (Login Items), Golden Setup Profile & Live Log")
 
             Button {
                 vm.toggleNightMode()
             } label: {
-                Label(vm.isNightMode ? "Day" : "Night", systemImage: vm.isNightMode ? "sun.max.fill" : "moon.fill")
+                Image(systemName: vm.isNightMode ? "sun.max.fill" : "moon.fill")
+                    .accessibilityLabel(vm.isNightMode ? "Day Mode" : "Night Mode")
             }
             .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-            .help(vm.isNightMode ? "Switch to Day Mode" : "Switch to Night Mode")
-
-            Button {
-                if !vm.showLog { vm.loadScheduledLogIfNeeded() }
-                vm.showLog.toggle()
-            } label: {
-                Text(vm.showLog ? "Hide Log" : "Show Log")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+            .help(vm.isNightMode ? "Switch to Day Mode (light appearance)" : "Switch to Night Mode (dark appearance)")
 
             Button {
                 vm.scanDependencies(forceRefresh: true)
@@ -7330,12 +7756,10 @@ struct DashboardView: View {
             Button {
                 showBatteryPopover.toggle()
             } label: {
-                Label(
-                    "Battery",
-                    systemImage: vm.travelModePauseReason != nil
-                        ? (vm.isWithinQuietHours() ? "moon.zzz.fill" : "battery.25")
-                        : "battery.100.bolt"
-                )
+                Image(systemName: vm.travelModePauseReason != nil
+                    ? (vm.isWithinQuietHours() ? "moon.zzz.fill" : "battery.25")
+                    : "battery.100.bolt")
+                .accessibilityLabel("Battery & Travel Guard")
             }
             .buttonStyle(SoftActionButtonStyle(
                 tone: vm.travelModePauseReason != nil
@@ -7343,7 +7767,9 @@ struct DashboardView: View {
                     : ((vm.pauseOnBatteryOrHotspot || vm.quietHoursEnabled) ? .lightGreen : .neutralGrey),
                 isNightMode: vm.isNightMode
             ))
-            .help("Travel Mode (Battery / Hotspot Pause) & Quiet Hours schedule")
+            .help(vm.travelModePauseReason != nil
+                ? "Battery & Travel Guard (Paused: \(vm.travelModePauseReason!)) — Click to adjust Battery/Hotspot & Quiet Hours"
+                : "Battery & Travel Guard — Pause updates on MacBook battery, hotspot, or Quiet Hours")
             .popover(isPresented: $showBatteryPopover, arrowEdge: .bottom) {
                 batterySchedulePopover
             }
@@ -7508,7 +7934,7 @@ struct DashboardView: View {
                             .allowsHitTesting(vm.activeCubeFace == .main)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else if vm.activeCubeFace == .backups {
-                        backupsCubeFace
+                        backupsCubeFace(width: geo.size.width)
                             .frame(width: geo.size.width, height: geo.size.height)
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .backups)
@@ -7560,7 +7986,7 @@ struct DashboardView: View {
                         .padding(12)
                         .textSelection(.enabled)
                 }
-                .frame(height: 150)
+                .frame(height: 120)
                 .background(vm.isNightMode ? Color(red: 0.08, green: 0.09, blue: 0.11) : Color(red: 0.92, green: 0.93, blue: 0.95))
             }
         }
@@ -8545,6 +8971,8 @@ cat <<EOF_INFO > "$APP_DIR/Contents/Info.plist"
   <true/>
   <key>LSMultipleInstancesProhibited</key>
   <true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Xguard uses Automation to inspect and toggle macOS Login Items at startup and perform updates when requested.</string>
   <key>LSArchitecturePriority</key>
   <array>
     <string>arm64</string>
