@@ -473,12 +473,6 @@ enum CubeFace: Int, Equatable {
     case about = 6
 }
 
-enum BackupsSubTab: String, CaseIterable, Identifiable {
-    case rollbacks = "App Rollbacks"
-    case snapshots = "APFS Snapshots"
-    var id: String { rawValue }
-}
-
 struct MacSpecRow: Identifiable {
     let id = UUID()
     let label: String
@@ -676,7 +670,6 @@ final class UpdaterViewModel: ObservableObject {
     @Published var dryRunPlan: DryRunPlanReport? = nil
     @Published var isPreparingDryRun: Bool = false
     @Published var profileStatusNote: String? = nil
-    @Published var backupsSubTab: BackupsSubTab = .rollbacks
     @Published var macSpecs: MacSpecsReport? = nil
     @Published var isLoadingMacSpecs: Bool = false
     @Published var auditStatusNote: String? = nil
@@ -5973,15 +5966,22 @@ struct DashboardView: View {
     }
 
     private var goldenSetupProfileCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "slider.horizontal.3")
+                    .foregroundStyle(Color.accentColor)
+                Text("Golden Setup Profile (~2 KB JSON)")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+            }
+
+            Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+
+            Text("Unlike Time Machine (which backs up gigabytes of full apps), this saves only your tiny Xguard config recipe — zero app binaries stored.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Golden Setup Profile (~2 KB JSON)")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Unlike Time Machine (which backs up gigabytes of full apps), this saves only your tiny Xguard config recipe — zero app binaries stored.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
                 Button {
                     vm.exportGoldenProfile()
                 } label: {
@@ -5999,13 +5999,15 @@ struct DashboardView: View {
                 .help("Restore your saved Golden Setup Profile JSON onto this Mac")
             }
 
-            VStack(alignment: .leading, spacing: 3) {
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
                 Text("How to restore your profile settings in Xguard:")
                     .font(.caption.weight(.bold))
                 Text("1. Save your Xguard-Golden-Profile-*.json safely (iCloud Drive, USB, or email) via Export Profile….")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("2. On a fresh macOS install or after reinstalling Xguard, open Update Xguard → click Import & Restore… and select that JSON file.")
+                Text("2. On a fresh macOS install or after reinstalling Xguard, open My Mac → click Import & Restore… and select that JSON file.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("3. Confirm to immediately restore your Pinned Apps, verified Apple Team ID pins, Travel Mode, Quiet Hours & Backup retention without touching installed apps.")
@@ -6019,10 +6021,10 @@ struct DashboardView: View {
                     .foregroundStyle(Color.accentColor)
             }
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
     }
 
     private var updatesCubeFace: some View {
@@ -6098,8 +6100,6 @@ struct DashboardView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 36)
-
-                    goldenSetupProfileCard
                 } else {
                     if let newVer = vm.pendingReleaseVer {
                         HStack(spacing: 10) {
@@ -6162,8 +6162,6 @@ struct DashboardView: View {
                     }
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
-
-                    goldenSetupProfileCard
 
                     HStack(spacing: 10) {
                         Image(systemName: readyApps.isEmpty ? "checkmark.circle.fill" : "square.stack.3d.up.fill")
@@ -6301,7 +6299,30 @@ struct DashboardView: View {
         }
     }
 
-    private var myMacCubeFace: some View {
+    @ViewBuilder
+    private var myMacSpecsPane: some View {
+        if vm.isLoadingMacSpecs && vm.macSpecs == nil {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Inspecting Mac hardware, displays, storage, and macOS environment...")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.vertical, 36)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+        } else if let specs = vm.macSpecs {
+            VStack(alignment: .leading, spacing: 12) {
+                macSpecSectionCard(title: "Hardware Specifications", systemImage: specs.isPortableMac ? "laptopcomputer" : "desktopcomputer", rows: specs.hardwareRows)
+                macSpecSectionCard(title: "Software & Security Environment", systemImage: "gearshape.fill", rows: specs.softwareRows)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func myMacCubeFace(width: CGFloat) -> some View {
+        let splitColumns = (width >= 860)
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
@@ -6337,19 +6358,25 @@ struct DashboardView: View {
                     .disabled(vm.macSpecs == nil)
                 }
 
-                if vm.isLoadingMacSpecs && vm.macSpecs == nil {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Inspecting Mac hardware, displays, storage, and macOS environment...")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                if splitColumns {
+                    HStack(alignment: .top, spacing: 16) {
+                        myMacSpecsPane
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                        Rectangle()
+                            .fill(dividerColor)
+                            .frame(width: 1)
+
+                        goldenSetupProfileCard
+                            .frame(width: min(max(width * 0.38, 300), 410), alignment: .topLeading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 36)
-                } else if let specs = vm.macSpecs {
-                    VStack(alignment: .leading, spacing: 12) {
-                        macSpecSectionCard(title: "Hardware Specifications", systemImage: specs.isPortableMac ? "laptopcomputer" : "desktopcomputer", rows: specs.hardwareRows)
-                        macSpecSectionCard(title: "Software & Security Environment", systemImage: "gearshape.fill", rows: specs.softwareRows)
+                } else {
+                    VStack(alignment: .leading, spacing: 14) {
+                        myMacSpecsPane
+                        Rectangle()
+                            .fill(dividerColor)
+                            .frame(height: 1)
+                        goldenSetupProfileCard
                     }
                 }
             }
@@ -6654,76 +6681,31 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var backupsHeaderBar: some View {
-        let deletableCount = vm.apfsSnapshots.filter { !$0.isProtectedOS }.count
-        VStack(alignment: .leading, spacing: 10) {
-            CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
-                Button {
-                    vm.showCubeFace(.main)
-                } label: {
-                    Label("Apps", systemImage: "chevron.left")
-                }
-                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+        CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
+            Button {
+                vm.showCubeFace(.main)
+            } label: {
+                Label("Apps", systemImage: "chevron.left")
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(vm.backupsSubTab == .rollbacks ? "App Rollback Backups" : "APFS Local Snapshots")
-                        .font(.headline)
-                    Text(vm.backupsSubTab == .rollbacks
-                        ? (vm.backupStatusNote ?? "Restore a previous .app version from ~/.config/sequoiaguard/backups or reclaim space.")
-                        : (vm.apfsStatusNote ?? "Inspect and reclaim disk space from local Time Machine & APFS snapshots."))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-
-                if vm.backupsSubTab == .rollbacks {
-                    Button {
-                        vm.toggleAutoPruneBackups()
-                    } label: {
-                        Label(vm.autoPruneBackups ? "Auto-Keep 2: ON" : "Auto-Keep 2: OFF", systemImage: "tray.2")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: vm.autoPruneBackups ? .lightGreen : .neutralGrey, isNightMode: vm.isNightMode))
-                    .help("Automatically keep only the newest 2 backups per app to save SSD space")
-
-                    Button {
-                        vm.loadBackups()
-                    } label: {
-                        Label(vm.isLoadingBackups ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                    .disabled(vm.isLoadingBackups || vm.isRestoringBackup)
-
-                    Button {
-                        confirmDeleteAllBackups(count: vm.backupItems.count)
-                    } label: {
-                        Label("Clean All (\(vm.backupItems.count))", systemImage: "trash")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-                    .disabled(vm.isLoadingBackups || vm.isRestoringBackup || vm.backupItems.isEmpty)
-                } else {
-                    Button {
-                        vm.loadApfsSnapshots()
-                    } label: {
-                        Label(vm.isLoadingSnapshots ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                    .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot)
-
-                    Button {
-                        confirmDeleteAllSnapshots(count: deletableCount)
-                    } label: {
-                        Label(vm.isDeletingSnapshot ? "Deleting..." : "Delete All (\(deletableCount))", systemImage: "trash")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
-                    .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot || deletableCount == 0)
-                }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Backups & APFS Local Snapshots")
+                    .font(.headline)
+                Text("Restore previous .app versions or reclaim space from local Time Machine & APFS snapshots — both visible below.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
 
-            Picker("Backup View", selection: $vm.backupsSubTab) {
-                Text("App Rollbacks (\(vm.backupItems.count))").tag(BackupsSubTab.rollbacks)
-                Text("APFS Snapshots (\(vm.apfsSnapshots.count))").tag(BackupsSubTab.snapshots)
+            Button {
+                vm.loadBackups()
+                vm.loadApfsSnapshots()
+            } label: {
+                Label((vm.isLoadingBackups || vm.isLoadingSnapshots) ? "Scanning..." : "Refresh All", systemImage: "arrow.clockwise")
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+            .disabled(vm.isLoadingBackups || vm.isLoadingSnapshots || vm.isRestoringBackup || vm.isDeletingSnapshot)
         }
     }
 
@@ -6767,86 +6749,156 @@ struct DashboardView: View {
     }
 
     private var backupsCubeFace: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+        let deletableCount = vm.apfsSnapshots.filter { !$0.isProtectedOS }.count
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
                 backupsHeaderBar
 
-                if vm.backupsSubTab == .rollbacks {
+                // Section 1: App Rollback Backups
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "clock.arrow.2.circlepath")
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("App Rollback Backups (\(vm.backupItems.count))")
+                                .font(.subheadline.weight(.bold))
+                            Text(vm.backupStatusNote ?? "Saved in ~/.config/sequoiaguard/backups · auto-keeping newest 2 per app")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            vm.toggleAutoPruneBackups()
+                        } label: {
+                            Label(vm.autoPruneBackups ? "Auto-Keep 2: ON" : "Auto-Keep 2: OFF", systemImage: "tray.2")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: vm.autoPruneBackups ? .lightGreen : .neutralGrey, isNightMode: vm.isNightMode))
+                        .help("Automatically keep only the newest 2 backups per app to save SSD space")
+
+                        Button {
+                            vm.loadBackups()
+                        } label: {
+                            Label(vm.isLoadingBackups ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                        .disabled(vm.isLoadingBackups || vm.isRestoringBackup)
+
+                        Button {
+                            confirmDeleteAllBackups(count: vm.backupItems.count)
+                        } label: {
+                            Label("Clean All (\(vm.backupItems.count))", systemImage: "trash")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                        .disabled(vm.isLoadingBackups || vm.isRestoringBackup || vm.backupItems.isEmpty)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+
+                    Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+
                     if vm.isLoadingBackups && vm.backupItems.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
+                                .controlSize(.small)
                             Text("Scanning saved backups in ~/.config/sequoiaguard/backups...")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 36)
+                        .padding(.vertical, 22)
                     } else if vm.backupItems.isEmpty {
-                        VStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             Image(systemName: "clock.arrow.2.circlepath")
-                                .font(.system(size: 32))
                                 .foregroundStyle(.secondary)
-                            Text("No App Backups Yet")
-                                .font(.headline)
-                            Text("Whenever Xguard updates a .app bundle, the previous version is automatically archived here for 1-click rollback.")
-                                .font(.subheadline)
+                            Text("No app backups yet — previous .app versions are archived automatically whenever Xguard updates an app.")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
+                            Spacer()
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(28)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                        .padding(16)
                     } else {
-                        VStack(spacing: 0) {
-                            ForEach(vm.backupItems) { backup in
-                                backupRowView(backup)
-                                if backup.id != vm.backupItems.last?.id {
-                                    Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
-                                }
+                        ForEach(vm.backupItems) { backup in
+                            backupRowView(backup)
+                            if backup.id != vm.backupItems.last?.id {
+                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
                             }
                         }
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
                     }
-                } else {
+                }
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+
+                // Section 2: APFS Local Snapshots
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "internaldrive")
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("APFS Local Snapshots (\(vm.apfsSnapshots.count))")
+                                .font(.subheadline.weight(.bold))
+                            Text(vm.apfsStatusNote ?? "Local Time Machine & APFS snapshots on / and /System/Volumes/Data")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            vm.loadApfsSnapshots()
+                        } label: {
+                            Label(vm.isLoadingSnapshots ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                        .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot)
+
+                        Button {
+                            confirmDeleteAllSnapshots(count: deletableCount)
+                        } label: {
+                            Label(vm.isDeletingSnapshot ? "Deleting..." : "Delete All (\(deletableCount))", systemImage: "trash")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                        .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot || deletableCount == 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+
+                    Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+
                     if vm.isLoadingSnapshots && vm.apfsSnapshots.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
+                                .controlSize(.small)
                             Text("Listing APFS snapshots on / and /System/Volumes/Data...")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 36)
+                        .padding(.vertical, 22)
                     } else if vm.apfsSnapshots.isEmpty {
-                        VStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             Image(systemName: "internaldrive")
-                                .font(.system(size: 32))
                                 .foregroundStyle(.secondary)
-                            Text("No APFS Local Snapshots Found")
-                                .font(.headline)
-                            Text("Your APFS volumes currently have zero local snapshots consuming space.")
-                                .font(.subheadline)
+                            Text("No APFS local snapshots found consuming purgeable space.")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
+                            Spacer()
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(28)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                        .padding(16)
                     } else {
-                        VStack(spacing: 0) {
-                            ForEach(vm.apfsSnapshots) { snap in
-                                snapshotRowView(snap)
-                                if snap.id != vm.apfsSnapshots.last?.id {
-                                    Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
-                                }
+                        ForEach(vm.apfsSnapshots) { snap in
+                            snapshotRowView(snap)
+                            if snap.id != vm.apfsSnapshots.last?.id {
+                                Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
                             }
                         }
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
                     }
                 }
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
             }
             .padding(20)
         }
@@ -7237,7 +7289,7 @@ struct DashboardView: View {
                 tone: vm.activeCubeFace == .updates || vm.activeCubeFace == .audit || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to Update Xguard, Audit Export & Golden Profile (⌘U)")
+            .help("Rotate to Update Xguard & Security Audit Export (⌘U)")
 
             Button {
                 vm.showCubeFace(.myMac, toggleIfSame: true)
@@ -7248,7 +7300,7 @@ struct DashboardView: View {
                 tone: vm.activeCubeFace == .myMac ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to About My Mac (Hardware & Software Specifications)")
+            .help("Rotate to My Mac (Hardware/Software Specs & Golden Setup Profile)")
 
             Button {
                 vm.toggleNightMode()
@@ -7480,7 +7532,7 @@ struct DashboardView: View {
                             .allowsHitTesting(vm.activeCubeFace == .audit)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else if vm.activeCubeFace == .myMac {
-                        myMacCubeFace
+                        myMacCubeFace(width: geo.size.width)
                             .frame(width: geo.size.width, height: geo.size.height)
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .myMac)
