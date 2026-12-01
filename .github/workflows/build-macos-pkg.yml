@@ -61,6 +61,8 @@ jobs:
           ls -lh "$HOME/Desktop/Xguard-Universal.pkg"
           mkdir -p dist-artifacts
           cp "$HOME/Desktop/Xguard-Universal.pkg" dist-artifacts/
+          shasum -a 256 dist-artifacts/Xguard-Universal.pkg | awk '{print $1}' > dist-artifacts/Xguard-Universal.pkg.sha256
+          cat dist-artifacts/Xguard-Universal.pkg.sha256
 
       - name: Verify Universal Mach-O architectures (arm64 + x86_64)
         run: |
@@ -70,11 +72,11 @@ jobs:
           echo "$ARCHS" | grep -qw "arm64"
           echo "$ARCHS" | grep -qw "x86_64"
 
-      - name: Upload Xguard-Universal.pkg Artifact
+      - name: Upload Xguard-Universal.pkg & SHA-256 Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Xguard-Universal-macOS
-          path: dist-artifacts/Xguard-Universal.pkg
+          path: dist-artifacts/
           retention-days: 30
 
       - name: Publish GitHub Release
@@ -83,7 +85,7 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg --clobber
+            gh release upload "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg dist-artifacts/Xguard-Universal.pkg.sha256 --clobber
           else
-            gh release create "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg --target "$TARGET_SHA" --title "Xguard $RELEASE_TAG" --notes "Universal (arm64 + x86_64) macOS build #${{ github.run_number }}."
+            gh release create "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg dist-artifacts/Xguard-Universal.pkg.sha256 --target "$TARGET_SHA" --title "Xguard $RELEASE_TAG" --notes "Universal (arm64 + x86_64) macOS build #${{ github.run_number }} (SHA-256 pinned)."
           fi
