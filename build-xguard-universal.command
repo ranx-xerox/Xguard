@@ -180,7 +180,16 @@ final class SparkleParserDelegate: NSObject, XMLParserDelegate {
             let lowerPath = (URL(string: url)?.path ?? url).lowercased()
             let archAttr = attributeDict["sparkle:architecture"] ?? attributeDict["architecture"] ?? ""
             let score = enclosureScore(url: url, archAttr: archAttr)
-            if url.hasPrefix("https://"), (lowerPath.hasSuffix(".zip") || lowerPath.hasSuffix(".dmg")), score >= 0, score >= currentItemUrlScore {
+            let supportedExt = lowerPath.hasSuffix(".zip")
+                || lowerPath.hasSuffix(".dmg")
+                || lowerPath.hasSuffix(".tar.xz")
+                || lowerPath.hasSuffix(".txz")
+                || lowerPath.hasSuffix(".tar.bz2")
+                || lowerPath.hasSuffix(".tbz2")
+                || lowerPath.hasSuffix(".tbz")
+                || lowerPath.hasSuffix(".tar.gz")
+                || lowerPath.hasSuffix(".tgz")
+            if url.hasPrefix("https://"), supportedExt, score >= 0, score >= currentItemUrlScore {
                 currentItemUrl = url
                 currentItemUrlScore = score
                 if !osAttr.isEmpty { currentItemOS = osAttr }
@@ -705,6 +714,8 @@ final class UpdaterViewModel: ObservableObject {
     @Published var activeStartupId: String? = nil
     @Published var startupStatusNote: String? = nil
     @Published var auditStatusNote: String? = nil
+    @Published var manualOnlyReasons: [String: String] = (UserDefaults.standard.dictionary(forKey: "XguardManualOnlyAppsV1") as? [String: String]) ?? [:]
+    @Published var manualOnlyUrls: [String: String] = (UserDefaults.standard.dictionary(forKey: "XguardManualOnlyUrlsV1") as? [String: String]) ?? [:]
 
     private let includeHomebrew = false
     private let includeMas = true
@@ -715,6 +726,8 @@ final class UpdaterViewModel: ObservableObject {
     private let appMgmtPromptDoneKey = "XguardAppManagementPromptDone"
     private let pinnedTeamsStorageKey = "XguardPinnedTeamIDs"
     private let disabledLoginItemsKey = "XguardDisabledLoginItemsV1"
+    private let manualOnlyAppsStorageKey = "XguardManualOnlyAppsV1"
+    private let manualOnlyUrlsStorageKey = "XguardManualOnlyUrlsV1"
     private let autoPruneBackupsStorageKey = "XguardAutoPruneBackups"
     private let pauseBatteryHotspotStorageKey = "XguardPauseBatteryHotspot"
     private let quietHoursEnabledStorageKey = "XguardQuietHoursEnabled"
@@ -1984,30 +1997,7 @@ final class UpdaterViewModel: ObservableObject {
 
                     let installedHasArm64 = appArchs.contains("arm64")
 
-                    if let feed = feedUrl, feed.hasPrefix("https://") {
-                        managerLabel = "Sparkle Appcast"
-                        if let sparkle = self.checkSparkleFeed(feed, allowPrerelease: wantsPre, requireArm64IfAvailable: installedHasArm64) {
-                            latestVer = sparkle.version
-                            latestBuild = sparkle.build
-                            dlUrl = sparkle.downloadUrl
-                            outdated = DepItemCompare.isNewer(
-                                latest: sparkle.version,
-                                latestBuild: sparkle.build,
-                                thanInstalled: installedVer,
-                                installedBuild: installedBuild,
-                                sourceIsCask: false,
-                                allowPrerelease: wantsPre
-                            )
-                        }
-                    } else if isMas {
-                        managerLabel = "Mac App Store"
-                        if let masInfo = masOutdatedMap[nameLower] {
-                            latestVer = masInfo.latest
-                            masId = masInfo.id
-                            outdated = true
-                        }
-                    } else if let cat = catalogMatch {
-                        managerLabel = "Vendor Website"
+                    let applyCatalogMatch: (VendorCatalogEntry) -> Void = { cat in
                         #if arch(arm64)
                         let caskArchAllowed = !installedHasArm64 || cat.supportsArm
                         #else
@@ -2043,6 +2033,49 @@ final class UpdaterViewModel: ObservableObject {
                         } else if caskArchAllowed, let dl = cat.downloadUrl {
                             dlUrl = dl
                         }
+                    }
+
+                    if let feed = feedUrl, feed.hasPrefix("https://") {
+                        managerLabel = "Sparkle Appcast"
+                        if let sparkle = self.checkSparkleFeed(feed, allowPrerelease: wantsPre, requireArm64IfAvailable: installedHasArm64) {
+                            latestVer = sparkle.version
+                            latestBuild = sparkle.build
+                            dlUrl = sparkle.downloadUrl
+                            outdated = DepItemCompare.isNewer(
+                                latest: sparkle.version,
+                                latestBuild: sparkle.build,
+                                thanInstalled: installedVer,
+                                installedBuild: installedBuild,
+                                sourceIsCask: false,
+                                allowPrerelease: wantsPre
+                            )
+                            if let cat = catalogMatch, cat.downloadUrl != nil,
+                               !DepItemCompare.isPlaceholder(cat.version),
+                               DepItemCompare.isNewer(
+                                   latest: cat.version,
+                                   latestBuild: cat.build,
+                                   thanInstalled: sparkle.version,
+                                   installedBuild: sparkle.build,
+                                   sourceIsCask: true,
+                                   allowPrerelease: wantsPre
+                               ) {
+                                managerLabel = "Sparkle + Vendor Cask"
+                                applyCatalogMatch(cat)
+                            }
+                        } else if let cat = catalogMatch {
+                            managerLabel = "Vendor Website"
+                            applyCatalogMatch(cat)
+                        }
+                    } else if isMas {
+                        managerLabel = "Mac App Store"
+                        if let masInfo = masOutdatedMap[nameLower] {
+                            latestVer = masInfo.latest
+                            masId = masInfo.id
+                            outdated = true
+                        }
+                    } else if let cat = catalogMatch {
+                        managerLabel = "Vendor Website"
+                        applyCatalogMatch(cat)
                     } else {
                         managerLabel = "Built-in / Vendor Updater"
                     }
@@ -2223,15 +2256,98 @@ final class UpdaterViewModel: ObservableObject {
         isVersionUnknown(item.installedVersion) || isVersionUnknown(item.latestVersion)
     }
 
+    private func manualAppStorageKey(_ item: DepItem) -> String {
+        if let p = item.appPath, !p.isEmpty {
+            return URL(fileURLWithPath: p).lastPathComponent.lowercased()
+        }
+        return item.manager.lowercased() + ":" + item.name.lowercased()
+    }
+
+    func isLearnedManualOnly(_ item: DepItem) -> Bool {
+        let key = manualAppStorageKey(item)
+        guard manualOnlyReasons[key] != nil else { return false }
+        if let recordedUrl = manualOnlyUrls[key], let currentDl = item.downloadUrl, recordedUrl != currentDl {
+            return false
+        }
+        return true
+    }
+
+    func manualUpdateReason(for item: DepItem) -> String? {
+        guard item.brokenReason == nil else { return nil }
+        let key = manualAppStorageKey(item)
+        if let learned = manualOnlyReasons[key] {
+            if let recordedUrl = manualOnlyUrls[key], let currentDl = item.downloadUrl, recordedUrl != currentDl {
+                // Vendor download URL changed since last failure — allow re-testing
+            } else {
+                return learned
+            }
+        }
+        if item.manager == "Built-in / Vendor Updater" {
+            return "Self-updating app — update inside the app (Open) or via Official Website"
+        }
+        let hasCliOrStore = item.manager == "Mac App Store"
+            || item.manager == "Homebrew Formula"
+            || item.manager == "Homebrew Cask"
+        if item.downloadUrl == nil && !hasCliOrStore {
+            return "No direct archive available — update inside the app (Open) or via Official Website"
+        }
+        if let dl = item.downloadUrl?.lowercased(), (dl.hasSuffix(".pkg") || dl.hasSuffix(".mpkg")) {
+            return "Uses a .pkg installer — update via Official Website or inside the app"
+        }
+        return nil
+    }
+
+    func canShowUpdateButton(_ item: DepItem) -> Bool {
+        if item.brokenReason != nil || hasUnknownVersion(item) { return false }
+        return manualUpdateReason(for: item) == nil
+    }
+
+    func recordManualOnlyApp(_ item: DepItem, reason: String) {
+        let key = manualAppStorageKey(item)
+        var reasons = manualOnlyReasons
+        reasons[key] = reason
+        manualOnlyReasons = reasons
+        UserDefaults.standard.set(reasons, forKey: manualOnlyAppsStorageKey)
+        if let dl = item.downloadUrl {
+            var urls = manualOnlyUrls
+            urls[key] = dl
+            manualOnlyUrls = urls
+            UserDefaults.standard.set(urls, forKey: manualOnlyUrlsStorageKey)
+        }
+    }
+
+    func clearManualOnlyApp(_ item: DepItem) {
+        let key = manualAppStorageKey(item)
+        var reasons = manualOnlyReasons
+        reasons.removeValue(forKey: key)
+        manualOnlyReasons = reasons
+        UserDefaults.standard.set(reasons, forKey: manualOnlyAppsStorageKey)
+        var urls = manualOnlyUrls
+        urls.removeValue(forKey: key)
+        manualOnlyUrls = urls
+        UserDefaults.standard.set(urls, forKey: manualOnlyUrlsStorageKey)
+        failedIds.remove(item.id)
+        statusMessage = "Auto-update check reset for \(item.name) — you can retry Update."
+    }
+
     func canAutoUpdate(_ item: DepItem) -> Bool {
         if item.isPinned || item.brokenReason != nil { return false }
         if hasUnknownVersion(item) { return false }
+        if manualUpdateReason(for: item) != nil { return false }
         let hasUpdater = item.downloadUrl != nil
             || item.manager == "Mac App Store"
             || item.manager == "Homebrew Formula"
             || item.manager == "Homebrew Cask"
         guard hasUpdater else { return false }
         return item.isOutdated
+    }
+
+    private func isAppCurrentlyRunning(at appPath: String) -> Bool {
+        guard let bid = readRawPlistDict(atPath: appPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String,
+              !bid.isEmpty else {
+            return false
+        }
+        return !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty
     }
 
     private func refreshUpdatedItem(id: String, targetAppPath: String?) {
@@ -2289,9 +2405,13 @@ final class UpdaterViewModel: ObservableObject {
     func updateSingle(_ item: DepItem) {
         guard !isUpdating else { return }
         guard canAutoUpdate(item) else {
-            statusMessage = hasUnknownVersion(item)
-                ? "Cannot auto-update \(item.name): installed version is Unknown."
-                : "No automated update package for \(item.name) — use Official Website or Open."
+            if let manualReason = manualUpdateReason(for: item) {
+                statusMessage = "\(item.name): \(manualReason)"
+            } else {
+                statusMessage = hasUnknownVersion(item)
+                    ? "Cannot auto-update \(item.name): installed version is Unknown."
+                    : "No automated update package for \(item.name) — use Official Website or Open."
+            }
             return
         }
 
@@ -2306,15 +2426,17 @@ final class UpdaterViewModel: ObservableObject {
             if let dl = item.downloadUrl, let targetPath = item.appPath {
                 let stagedRes = self.stageSparkleUpdate(item: item, downloadUrl: dl, targetAppPath: targetPath)
                 let finalRes: (ok: Bool, message: String)
+                let learnedManualReason = stagedRes.manualOnlyReason
                 if let staged = stagedRes.staged {
                     defer { try? FileManager.default.removeItem(atPath: staged.tmpDir) }
                     let direct = self.tryDirectUserReplace(newAppPath: staged.newAppPath, targetAppPath: staged.targetAppPath)
+                    let runningSuffix = self.isAppCurrentlyRunning(at: targetPath) ? " (relaunch \(item.name) to switch to new version)" : ""
                     if direct.ok {
-                        finalRes = (true, "Updated \(item.name) cleanly (0 prompts).")
+                        finalRes = (true, "Updated \(item.name) cleanly (0 prompts)\(runningSuffix).")
                     } else {
                         let batchRes = self.replaceAppsBatchWithOsascript([staged])
                         finalRes = batchRes.succeededIds.contains(item.id)
-                            ? (true, "Updated \(item.name) (ownership repaired for 0-prompt future updates).")
+                            ? (true, "Updated \(item.name) (ownership repaired for 0-prompt future updates)\(runningSuffix).")
                             : (false, batchRes.message)
                     }
                 } else {
@@ -2326,6 +2448,9 @@ final class UpdaterViewModel: ObservableObject {
                         self.refreshUpdatedItem(id: item.id, targetAppPath: targetPath)
                     } else {
                         self.failedIds.insert(item.id)
+                        if let mReason = learnedManualReason {
+                            self.recordManualOnlyApp(item, reason: mReason)
+                        }
                     }
                     self.isUpdating = false
                     self.updatingId = nil
@@ -2457,21 +2582,75 @@ final class UpdaterViewModel: ObservableObject {
         return (succeeded, "Updated \(succeeded.count)/\(batch.count) protected app(s) with 1 admin prompt (\(names)).")
     }
 
-    private func stageSparkleUpdate(item: DepItem, downloadUrl: String, targetAppPath: String) -> (staged: StagedAppUpdate?, error: String?) {
+    private func findAppBundle(inside rootDir: String, preferredName: String, maxDepth: Int = 3) -> String? {
+        let fm = FileManager.default
+        let direct = rootDir + "/" + preferredName
+        if fm.fileExists(atPath: direct) { return direct }
+        var queue: [(dir: String, depth: Int)] = [(rootDir, 0)]
+        var fallbackApp: String? = nil
+        while !queue.isEmpty {
+            let cur = queue.removeFirst()
+            guard let entries = try? fm.contentsOfDirectory(atPath: cur.dir) else { continue }
+            for entry in entries {
+                if entry.hasPrefix(".") || entry == "__MACOSX" { continue }
+                let full = cur.dir + "/" + entry
+                if entry == preferredName {
+                    return full
+                }
+                if entry.hasSuffix(".app") {
+                    if fallbackApp == nil { fallbackApp = full }
+                    continue
+                }
+                if cur.depth < maxDepth {
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
+                        queue.append((full, cur.depth + 1))
+                    }
+                }
+            }
+        }
+        return fallbackApp
+    }
+
+    private func containsPkgInstaller(inside rootDir: String, maxDepth: Int = 2) -> Bool {
+        let fm = FileManager.default
+        var queue: [(dir: String, depth: Int)] = [(rootDir, 0)]
+        while !queue.isEmpty {
+            let cur = queue.removeFirst()
+            guard let entries = try? fm.contentsOfDirectory(atPath: cur.dir) else { continue }
+            for entry in entries {
+                if entry.hasPrefix(".") || entry == "__MACOSX" { continue }
+                let lower = entry.lowercased()
+                if lower.hasSuffix(".pkg") || lower.hasSuffix(".mpkg") {
+                    return true
+                }
+                if cur.depth < maxDepth {
+                    let full = cur.dir + "/" + entry
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue, !lower.hasSuffix(".app") {
+                        queue.append((full, cur.depth + 1))
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private func stageSparkleUpdate(item: DepItem, downloadUrl: String, targetAppPath: String) -> (staged: StagedAppUpdate?, error: String?, manualOnlyReason: String?) {
         let name = item.name
         let bundleId = (readRawPlistDict(atPath: targetAppPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String) ?? ""
         let oldTeam = teamIdentifier(at: targetAppPath)
         guard !oldTeam.isEmpty else {
-            return (nil, "Skipped \(name): could not read Apple Team ID signature.")
+            return (nil, "Skipped \(name): could not read Apple Team ID signature.", nil)
         }
         if !bundleId.isEmpty, let pinned = pinnedTeamId(for: bundleId), pinned != oldTeam {
-            return (nil, "Security Block (\(name)): installed Team ID '\(oldTeam)' does not match pinned Team ID '\(pinned)'.")
+            return (nil, "Security Block (\(name)): installed Team ID '\(oldTeam)' does not match pinned Team ID '\(pinned)'.", nil)
         }
         if !bundleId.isEmpty && oldTeam != "not set" {
             savePinnedTeamId(oldTeam, for: bundleId)
         }
         guard let url = URL(string: downloadUrl), url.scheme == "https" else {
-            return (nil, "Invalid download URL for \(name).")
+            return (nil, "Invalid download URL for \(name).", "Vendor URL missing HTTPS — update via Official Website or inside the app")
         }
 
         let tmpDir = NSTemporaryDirectory() + "xg-upd-" + UUID().uuidString
@@ -2485,16 +2664,16 @@ final class UpdaterViewModel: ObservableObject {
         }
 
         let archivePath = tmpDir + "/update.bin"
-        let dlRes = runShell("curl -fsSL -A 'Xguard/1.0' " + shellEscape(downloadUrl) + " -o " + shellEscape(archivePath))
+        let dlRes = runShell("curl -fSL -A 'Xguard/1.0' " + shellEscape(downloadUrl) + " -o " + shellEscape(archivePath))
         guard dlRes.status == 0 else {
-            return (nil, "Download failed for \(name).")
+            return (nil, "Download failed for \(name).", nil)
         }
 
         if let expected = item.expectedSha256?.lowercased(), expected.count == 64 {
             let shaRes = runShell("shasum -a 256 " + shellEscape(archivePath) + " | awk '{print $1}'")
             let actual = shaRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard actual == expected else {
-                return (nil, "Rejected \(name): SHA-256 checksum mismatch.")
+                return (nil, "Rejected \(name): SHA-256 checksum mismatch.", nil)
             }
         }
 
@@ -2503,35 +2682,52 @@ final class UpdaterViewModel: ObservableObject {
         var mountedDmg = false
         defer {
             if mountedDmg {
-                _ = runShell("hdiutil detach " + shellEscape(extractDir) + " -quiet")
+                _ = runShell("/usr/bin/hdiutil detach " + shellEscape(extractDir) + " -quiet -force >/dev/null 2>&1 || true")
             }
         }
 
         let fileType = runShell("file -b " + shellEscape(archivePath)).stdout.lowercased()
-        if fileType.contains("zip") || downloadUrl.lowercased().hasSuffix(".zip") {
+        let lowerUrl = downloadUrl.lowercased()
+        if fileType.contains("html") || fileType.contains("ascii text") || fileType.contains("utf-8 text") {
+            return (nil, "\(name) download link returned a webpage — update via Official Website or inside the app.", "Vendor serves a download webpage — use Official Website or Open")
+        } else if fileType.contains("zip") || lowerUrl.hasSuffix(".zip") {
             let unz = runShell("ditto -xk " + shellEscape(archivePath) + " " + shellEscape(extractDir))
-            guard unz.status == 0 else { return (nil, "Failed extracting \(name) zip.") }
+            guard unz.status == 0 else {
+                return (nil, "Failed extracting \(name) zip.", "Could not extract vendor archive — update via Official Website or Open")
+            }
+        } else if fileType.contains("xz") || fileType.contains("bzip2") || fileType.contains("gzip") || fileType.contains("tar archive")
+                    || lowerUrl.hasSuffix(".tar.xz") || lowerUrl.hasSuffix(".txz")
+                    || lowerUrl.hasSuffix(".tar.bz2") || lowerUrl.hasSuffix(".tbz2") || lowerUrl.hasSuffix(".tbz")
+                    || lowerUrl.hasSuffix(".tar.gz") || lowerUrl.hasSuffix(".tgz") {
+            let untar = runShell("/usr/bin/tar -xf " + shellEscape(archivePath) + " -C " + shellEscape(extractDir))
+            guard untar.status == 0 else {
+                return (nil, "Failed extracting \(name) tar archive.", "Unsupported archive layout — update via Official Website or Open")
+            }
         } else {
             let dmgPath = tmpDir + "/update.dmg"
             try? fm.moveItem(atPath: archivePath, toPath: dmgPath)
-            let mnt = runShell("hdiutil attach -nobrowse -quiet -mountpoint " + shellEscape(extractDir) + " " + shellEscape(dmgPath))
+            let mnt = runShell("yes | /usr/bin/hdiutil attach -nobrowse -readonly -quiet -mountpoint " + shellEscape(extractDir) + " " + shellEscape(dmgPath) + " >/dev/null 2>&1")
             if mnt.status == 0 {
                 mountedDmg = true
             } else {
                 let unz = runShell("ditto -xk " + shellEscape(dmgPath) + " " + shellEscape(extractDir))
-                guard unz.status == 0 else { return (nil, "Failed opening \(name) installer archive.") }
+                if unz.status != 0 {
+                    let untar = runShell("/usr/bin/tar -xf " + shellEscape(dmgPath) + " -C " + shellEscape(extractDir))
+                    guard untar.status == 0 else {
+                        return (nil, "Failed opening \(name) installer archive.", "Installer format unsupported — update via Official Website or Open")
+                    }
+                }
             }
         }
 
         let bundleName = URL(fileURLWithPath: targetAppPath).lastPathComponent
-        let candidate = extractDir + "/" + bundleName
         let sourceAppPath: String
-        if fm.fileExists(atPath: candidate) {
-            sourceAppPath = candidate
-        } else if let firstApp = (try? fm.contentsOfDirectory(atPath: extractDir))?.first(where: { $0.hasSuffix(".app") }) {
-            sourceAppPath = extractDir + "/" + firstApp
+        if let foundApp = findAppBundle(inside: extractDir, preferredName: bundleName, maxDepth: 3) {
+            sourceAppPath = foundApp
+        } else if containsPkgInstaller(inside: extractDir, maxDepth: 2) {
+            return (nil, "\(name) uses a .pkg installer — update via Official Website or inside the app.", "Uses a .pkg installer — update via Official Website or inside the app")
         } else {
-            return (nil, "No .app bundle found inside \(name) archive.")
+            return (nil, "No .app bundle found inside \(name) archive.", "No .app bundle in download — update inside the app (Open) or via Official Website")
         }
 
         let stagedDir = tmpDir + "/staged"
@@ -2539,7 +2735,7 @@ final class UpdaterViewModel: ObservableObject {
         let stagedAppPath = stagedDir + "/" + bundleName
         let copyStaged = runShell("ditto " + shellEscape(sourceAppPath) + " " + shellEscape(stagedAppPath))
         guard copyStaged.status == 0 else {
-            return (nil, "Failed staging \(name) update bundle.")
+            return (nil, "Failed staging \(name) update bundle.", nil)
         }
 
         let newInfoPath = stagedAppPath + "/Contents/Info.plist"
@@ -2547,21 +2743,21 @@ final class UpdaterViewModel: ObservableObject {
            let newInfo = try? PropertyListSerialization.propertyList(from: newPlistData, format: nil) as? [String: Any] {
             if let minSys = newInfo["LSMinimumSystemVersion"] as? String, !minSys.isEmpty,
                DepItemCompare.compare(currentOSVersion, minSys) < 0 {
-                return (nil, "Skipped \(name): update requires macOS \(minSys) (you run \(currentOSVersion)).")
+                return (nil, "Skipped \(name): update requires macOS \(minSys) (you run \(currentOSVersion)).", nil)
             }
             if let execName = newInfo["CFBundleExecutable"] as? String {
                 let execPath = stagedAppPath + "/Contents/MacOS/" + execName
                 let newArchs = detectBinaryArchs(executablePath: execPath)
                 #if arch(x86_64)
                 if !newArchs.isEmpty && !newArchs.contains("x86_64") {
-                    return (nil, "Skipped \(name): update is Apple Silicon (arm64) only and cannot run on Intel x86_64.")
+                    return (nil, "Skipped \(name): update is Apple Silicon (arm64) only and cannot run on Intel x86_64.", nil)
                 }
                 #elseif arch(arm64)
                 let oldInfo = readRawPlistDict(atPath: targetAppPath + "/Contents/Info.plist")
                 let oldExecName = (oldInfo?["CFBundleExecutable"] as? String) ?? execName
                 let oldArchs = detectBinaryArchs(executablePath: targetAppPath + "/Contents/MacOS/" + oldExecName)
                 if !newArchs.isEmpty && oldArchs.contains("arm64") && !newArchs.contains("arm64") {
-                    return (nil, "Skipped \(name): update lacks native Apple Silicon (arm64) support.")
+                    return (nil, "Skipped \(name): update lacks native Apple Silicon (arm64) support.", nil)
                 }
                 #endif
             }
@@ -2569,27 +2765,30 @@ final class UpdaterViewModel: ObservableObject {
 
         let verifyRes = runShell("codesign --verify --deep --strict " + shellEscape(stagedAppPath))
         guard verifyRes.status == 0 else {
-            return (nil, "Rejected \(name): code signature verification failed.")
+            return (nil, "Rejected \(name): code signature verification failed.", nil)
         }
         let newTeam = teamIdentifier(at: stagedAppPath)
         let stagedBundleId = (readRawPlistDict(atPath: stagedAppPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String) ?? ""
         let expectedTeam = (!stagedBundleId.isEmpty ? pinnedTeamId(for: stagedBundleId) : nil) ?? oldTeam
         guard newTeam == expectedTeam && (expectedTeam == "not set" || newTeam != "not set") else {
-            return (nil, "SECURITY BLOCK (\(name)): Apple Team ID mismatch (expected \(expectedTeam), got \(newTeam)).")
+            return (nil, "SECURITY BLOCK (\(name)): Apple Team ID mismatch (expected \(expectedTeam), got \(newTeam)).", nil)
         }
         if !stagedBundleId.isEmpty && newTeam != "not set" && !newTeam.isEmpty {
             savePinnedTeamId(newTeam, for: stagedBundleId)
         }
 
         keepTmpDir = true
-        return (StagedAppUpdate(item: item, tmpDir: tmpDir, newAppPath: stagedAppPath, targetAppPath: targetAppPath), nil)
+        return (StagedAppUpdate(item: item, tmpDir: tmpDir, newAppPath: stagedAppPath, targetAppPath: targetAppPath), nil, nil)
     }
 
     func updateAll(bypassTravelMode: Bool = false) {
         guard !isUpdating else { return }
         let targets = items.filter { canAutoUpdate($0) }
+        let skippedManualCount = items.filter { $0.isOutdated && !$0.isPinned && manualUpdateReason(for: $0) != nil }.count
         guard !targets.isEmpty else {
-            statusMessage = "No eligible updates ready."
+            statusMessage = skippedManualCount > 0
+                ? "\(skippedManualCount) outdated app(s) must be updated inside the app (Open) or via Official Website."
+                : "No eligible updates ready."
             return
         }
         if !bypassTravelMode, let pauseReason = travelModePauseReason {
@@ -2630,13 +2829,18 @@ final class UpdaterViewModel: ObservableObject {
                     self.batchUpdateLabel = "Updating \(stepNum)/\(targets.count) — \(item.name)..."
                     self.statusMessage = "Updating \(stepNum)/\(targets.count) — \(item.name)..."
                 }
-                if (item.manager == "Sparkle Appcast" || item.manager == "Vendor Website"),
+                if (item.manager == "Sparkle Appcast" || item.manager == "Sparkle + Vendor Cask" || item.manager == "Vendor Website"),
                    let dl = item.downloadUrl, let path = item.appPath {
                     let stagedRes = self.stageSparkleUpdate(item: item, downloadUrl: dl, targetAppPath: path)
                     guard let staged = stagedRes.staged else {
                         let errMsg = stagedRes.error ?? "Failed staging \(item.name)."
+                        let learnedReason = stagedRes.manualOnlyReason
                         DispatchQueue.main.async {
                             self.logOutput += "\n[\(item.manager)] \(errMsg)"
+                            self.failedIds.insert(item.id)
+                            if let mReason = learnedReason {
+                                self.recordManualOnlyApp(item, reason: mReason)
+                            }
                         }
                         continue
                     }
@@ -2688,7 +2892,10 @@ final class UpdaterViewModel: ObservableObject {
                 self.batchUpdateCurrent = 0
                 self.batchUpdateTotal = 0
                 self.batchUpdateLabel = ""
-                self.statusMessage = "Completed \(okCount)/\(targets.count) app updates."
+                let manualSuffix = skippedManualCount > 0
+                    ? " · \(skippedManualCount) app(s) require in-app or website update"
+                    : ""
+                self.statusMessage = "Completed \(okCount)/\(targets.count) app updates\(manualSuffix)."
                 self.scanDependencies()
             }
         }
@@ -4807,7 +5014,7 @@ final class UpdaterViewModel: ObservableObject {
                 var bytes: Int64 = 0
                 var sizeLabel = "CLI / Store"
 
-                if (item.manager == "Sparkle Appcast" || item.manager == "Vendor Website"),
+                if (item.manager == "Sparkle Appcast" || item.manager == "Sparkle + Vendor Cask" || item.manager == "Vendor Website"),
                    let dl = item.downloadUrl, let path = item.appPath {
                     sourceTarget = dl
                     bytes = self.fetchHeadContentLength(urlString: dl)
@@ -6275,7 +6482,7 @@ struct DashboardView: View {
                 .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
             }
 
-            if item.brokenReason == nil && !vm.hasUnknownVersion(item) {
+            if vm.canShowUpdateButton(item) {
                 Button(vm.updatingId == item.id ? "Updating..." : "Update") {
                     vm.updateSingle(item)
                 }
@@ -6283,7 +6490,7 @@ struct DashboardView: View {
                 .disabled(vm.isUpdating || !vm.canAutoUpdate(item))
                 .help(vm.canAutoUpdate(item)
                     ? "Update \(item.name) directly (0 prompts if writable, or Homebrew CLI upgrade)"
-                    : (item.isPinned ? "Pinned — click Unpin to enable updates" : "No automated update package ready — use Official Website or Open"))
+                    : (item.isPinned ? "Pinned — click Unpin to enable updates" : "\(item.name) is already up to date"))
             }
 
             Button(compact ? "Website" : "Official Website") {
@@ -6305,6 +6512,7 @@ struct DashboardView: View {
     @ViewBuilder
     private func appRowView(index: Int, item: DepItem, isCompact: Bool) -> some View {
         let isRowUpdating = (vm.updatingId == item.id)
+        let manualNote = vm.manualUpdateReason(for: item)
         VStack(alignment: .leading, spacing: 6) {
             if isCompact {
                 VStack(alignment: .leading, spacing: 7) {
@@ -6318,6 +6526,16 @@ struct DashboardView: View {
                                 .foregroundStyle(item.brokenReason != nil ? Color.red : Color.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            if let note = manualNote {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "info.circle.fill")
+                                        .font(.caption2)
+                                    Text(note)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(2)
+                                }
+                                .foregroundStyle(Color.orange)
+                            }
                         }
                         Spacer(minLength: 6)
                         appRowVersionLabel(item)
@@ -6338,6 +6556,16 @@ struct DashboardView: View {
                             .foregroundStyle(item.brokenReason != nil ? Color.red : Color.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if let note = manualNote {
+                            HStack(spacing: 4) {
+                                Image(systemName: "info.circle.fill")
+                                    .font(.caption2)
+                                Text(note)
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(2)
+                            }
+                            .foregroundStyle(Color.orange)
+                        }
                     }
                     Spacer()
                     appRowVersionLabel(item)
@@ -6364,6 +6592,11 @@ struct DashboardView: View {
         .padding(.vertical, 8)
         .background(index % 2 == 0 ? bodyBg : rowEvenBg)
         .contextMenu {
+            if vm.isLearnedManualOnly(item) {
+                Button("Retry Auto-Update with Xguard") {
+                    vm.clearManualOnlyApp(item)
+                }
+            }
             if item.appPath != nil && item.brokenReason == nil {
                 Button("Inspect Security X-Ray…") {
                     vm.inspectAppSecurityXRay(item)
@@ -7737,6 +7970,14 @@ struct DashboardView: View {
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
 
+                if let disk = vm.diskSpaceInfo {
+                    Rectangle()
+                        .fill(dividerColor)
+                        .frame(height: 1)
+
+                    storageUsageCard(disk)
+                }
+
                 Rectangle()
                     .fill(dividerColor)
                     .frame(height: 1)
@@ -7823,14 +8064,6 @@ struct DashboardView: View {
                 }
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
-
-                if let disk = vm.diskSpaceInfo {
-                    Rectangle()
-                        .fill(dividerColor)
-                        .frame(height: 1)
-
-                    storageUsageCard(disk)
-                }
             }
             .padding(20)
         }
