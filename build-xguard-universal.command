@@ -488,6 +488,18 @@ struct MacSpecsReport {
     let collectedAt: String
 }
 
+struct DiskSpaceInfo {
+    let volumeName: String
+    let totalBytes: Int64
+    let availableBytes: Int64
+    let usedBytes: Int64
+    let usedFraction: Double
+    let usedLabel: String
+    let availableLabel: String
+    let totalLabel: String
+    let percentLabel: String
+}
+
 enum AppFilterMode: String, CaseIterable, Identifiable {
     case all = "All"
     case updates = "Updates Ready"
@@ -645,6 +657,9 @@ final class UpdaterViewModel: ObservableObject {
     @Published var fileVaultDetail: String = "Checking FileVault..."
     @Published var sipEnabled: Bool? = nil
     @Published var sipDetail: String = "Checking SIP..."
+    @Published var timeMachineEnabled: Bool? = nil
+    @Published var timeMachineDetail: String = "Checking Time Machine..."
+    @Published var diskSpaceInfo: DiskSpaceInfo? = nil
     @Published var showHiddenFinderFiles: Bool = false
     @Published var isTogglingHiddenFiles: Bool = false
     @Published var edgeSnapEnabled: Bool = false
@@ -927,6 +942,10 @@ final class UpdaterViewModel: ObservableObject {
                     self.loadLaunchAgents()
                 } else if face == .myMac {
                     if self.macSpecs == nil && !self.isLoadingMacSpecs { self.loadMacSpecs() }
+                    if !self.isLoadingStartupApps { self.loadStartupApps() }
+                } else if face == .audit {
+                    self.refreshSystemIndicators()
+                    if !self.isLoadingAgents { self.loadLaunchAgents() }
                     if !self.isLoadingStartupApps { self.loadStartupApps() }
                 }
             }
@@ -3245,6 +3264,40 @@ final class UpdaterViewModel: ObservableObject {
                 ? "System Integrity Protection (SIP) is ENABLED"
                 : "System Integrity Protection (SIP): \(sipOut.isEmpty ? "disabled or custom" : sipOut)"
 
+            // 8. Time Machine Backup Destination & Latest Snapshot
+            let tmDestRes = self.runShell("/usr/bin/tmutil destinationinfo 2>&1 || true")
+            let tmDestOut = tmDestRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tmLower = tmDestOut.lowercased()
+            let tmConfigured = !tmDestOut.isEmpty && !tmLower.contains("no destinations configured") && tmLower.contains("name")
+            var tmDestName = ""
+            if tmConfigured {
+                for line in tmDestOut.components(separatedBy: .newlines) {
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix("Name") {
+                        let parts = trimmed.split(separator: ":", maxSplits: 1)
+                        if parts.count == 2 {
+                            tmDestName = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                            break
+                        }
+                    }
+                }
+            }
+            let tmLatestRaw = tmConfigured
+                ? self.runShell("/usr/bin/tmutil latestbackup 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            let tmLatestTag = tmLatestRaw.isEmpty ? "" : URL(fileURLWithPath: tmLatestRaw).lastPathComponent
+            let tmOn = tmConfigured
+            let tmDetail: String
+            if tmConfigured {
+                let targetPart = tmDestName.isEmpty ? "Configured" : "Target: \(tmDestName)"
+                let latestPart = tmLatestTag.isEmpty ? "No mounted backup yet (connect drive)" : "Latest: \(tmLatestTag)"
+                tmDetail = "Time Machine ON · \(targetPart) · \(latestPart)"
+            } else {
+                tmDetail = "Time Machine is NOT configured — set up a backup disk in System Settings → General → Time Machine"
+            }
+
+            let diskInfo = self.computeRootDiskSpace()
+
             let battOut = self.runShell("/usr/bin/pmset -g batt 2>/dev/null || true").stdout
             let onBatt = battOut.contains("Battery Power")
 
@@ -3261,6 +3314,11 @@ final class UpdaterViewModel: ObservableObject {
                 self.fileVaultDetail = fvDetail
                 self.sipEnabled = sipOn
                 self.sipDetail = sipDetail
+                self.timeMachineEnabled = tmOn
+                self.timeMachineDetail = tmDetail
+                if let diskInfo = diskInfo {
+                    self.diskSpaceInfo = diskInfo
+                }
                 self.isOnBatteryPower = onBatt
                 if !self.isTogglingHiddenFiles {
                     self.showHiddenFinderFiles = hiddenOn
@@ -3270,6 +3328,48 @@ final class UpdaterViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func computeRootDiskSpace() -> DiskSpaceInfo? {
+        let rootURL = URL(fileURLWithPath: "/")
+        guard let vals = try? rootURL.resourceValues(forKeys: [
+            .volumeNameKey,
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ]) else {
+            return nil
+        }
+        guard let totalInt = vals.volumeTotalCapacity, totalInt > 0 else { return nil }
+        let total = Int64(totalInt)
+        let availImportant = vals.volumeAvailableCapacityForImportantUsage ?? 0
+        let availBasic = Int64(vals.volumeAvailableCapacity ?? 0)
+        let avail = min(total, max(0, availImportant > 0 ? availImportant : availBasic))
+        let used = max(0, total - avail)
+        let frac = total > 0 ? min(1.0, max(0.0, Double(used) / Double(total))) : 0.0
+        let pct = Int((frac * 100.0).rounded())
+
+        let fmt = ByteCountFormatter()
+        fmt.countStyle = .file
+        fmt.allowedUnits = [.useGB, .useTB]
+        fmt.includesUnit = true
+
+        let usedStr = fmt.string(fromByteCount: used)
+        let availStr = fmt.string(fromByteCount: avail)
+        let totalStr = fmt.string(fromByteCount: total)
+        let volName = vals.volumeName ?? "Macintosh HD"
+
+        return DiskSpaceInfo(
+            volumeName: volName,
+            totalBytes: total,
+            availableBytes: avail,
+            usedBytes: used,
+            usedFraction: frac,
+            usedLabel: usedStr,
+            availableLabel: availStr,
+            totalLabel: totalStr,
+            percentLabel: "\(pct)%"
+        )
     }
 
     func setShowHiddenFinderFiles(_ enabled: Bool) {
@@ -3441,8 +3541,13 @@ final class UpdaterViewModel: ObservableObject {
                 return a.name > b.name
             }
 
+            let diskInfo = self.computeRootDiskSpace()
+
             DispatchQueue.main.async {
                 self.apfsSnapshots = list
+                if let diskInfo = diskInfo {
+                    self.diskSpaceInfo = diskInfo
+                }
                 self.isLoadingSnapshots = false
                 let deletableCount = list.filter { !$0.isProtectedOS }.count
                 self.apfsStatusNote = list.isEmpty
@@ -3669,8 +3774,13 @@ final class UpdaterViewModel: ObservableObject {
                 finalEntries = kept
             }
 
+            let diskInfo = self.computeRootDiskSpace()
+
             DispatchQueue.main.async {
                 self.backupItems = finalEntries
+                if let diskInfo = diskInfo {
+                    self.diskSpaceInfo = diskInfo
+                }
                 self.isLoadingBackups = false
                 let pruneTag = self.autoPruneBackups ? " · Auto-keeping newest 2 per app" : ""
                 let prunedNote = autoPruned > 0 ? " (pruned \(autoPruned) older)" : ""
@@ -4065,6 +4175,12 @@ final class UpdaterViewModel: ObservableObject {
             rows.append(["Posture", "Gatekeeper", gatekeeperEnabled == true ? "ON" : "OFF", gatekeeperDetail, ""].map(csvEscape).joined(separator: ","))
             rows.append(["Posture", "XProtect", xprotectEnabled == true ? "ON" : "OFF", xprotectDetail, ""].map(csvEscape).joined(separator: ","))
             rows.append(["Posture", "SIP", sipEnabled == true ? "ON" : "OFF", sipDetail, ""].map(csvEscape).joined(separator: ","))
+            rows.append(["Posture", "Time Machine", timeMachineEnabled == true ? "ON" : "OFF", timeMachineDetail, ""].map(csvEscape).joined(separator: ","))
+            let activeAgents = launchAgents.filter { $0.isEnabled }
+            for ag in activeAgents {
+                let statusStr = ag.isOrphaned ? "ORPHANED" : "ACTIVE"
+                rows.append(["Agent", ag.label, statusStr, ag.scope, ag.programPath ?? ag.plistPath].map(csvEscape).joined(separator: ","))
+            }
             for row in selfUpdateRows {
                 rows.append(["Audit", row.label, row.isWarning ? "WARNING" : "OK", row.detail, isoNow].map(csvEscape).joined(separator: ","))
             }
@@ -4084,6 +4200,7 @@ final class UpdaterViewModel: ObservableObject {
                 auditStatusNote = "CSV export failed: \(error.localizedDescription)"
             }
         } else {
+            let activeAgents = launchAgents.filter { $0.isEnabled }
             let payload: [String: Any] = [
                 "generatedAt": isoNow,
                 "xguardVersion": appVer,
@@ -4096,9 +4213,17 @@ final class UpdaterViewModel: ObservableObject {
                     "gatekeeperEnabled": gatekeeperEnabled as Any,
                     "xprotectEnabled": xprotectEnabled as Any,
                     "sipEnabled": sipEnabled as Any,
+                    "timeMachineEnabled": timeMachineEnabled as Any,
+                    "timeMachineDetail": timeMachineDetail,
                     "travelModePauseBatteryHotspot": pauseOnBatteryOrHotspot,
                     "quietHoursEnabled": quietHoursEnabled
                 ],
+                "activeAgents": activeAgents.map { [
+                    "label": $0.label,
+                    "scope": $0.scope,
+                    "isOrphaned": $0.isOrphaned,
+                    "programPath": $0.programPath ?? ""
+                ] },
                 "pinnedTeamIds": loadPinnedTeamIds(),
                 "auditChecks": selfUpdateRows.map { [
                     "label": $0.label,
@@ -4164,6 +4289,12 @@ final class UpdaterViewModel: ObservableObject {
         rows.append(["Posture", "Gatekeeper", gatekeeperEnabled == true ? "ON" : "OFF", gatekeeperDetail, ""].map(csvEscape).joined(separator: ","))
         rows.append(["Posture", "XProtect", xprotectEnabled == true ? "ON" : "OFF", xprotectDetail, ""].map(csvEscape).joined(separator: ","))
         rows.append(["Posture", "SIP", sipEnabled == true ? "ON" : "OFF", sipDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Posture", "Time Machine", timeMachineEnabled == true ? "ON" : "OFF", timeMachineDetail, ""].map(csvEscape).joined(separator: ","))
+        let activeAgents = launchAgents.filter { $0.isEnabled }
+        for ag in activeAgents {
+            let statusStr = ag.isOrphaned ? "ORPHANED" : "ACTIVE"
+            rows.append(["Agent", ag.label, statusStr, ag.scope, ag.programPath ?? ag.plistPath].map(csvEscape).joined(separator: ","))
+        }
         for row in selfUpdateRows {
             rows.append(["Audit", row.label, row.isWarning ? "WARNING" : "OK", row.detail, isoNow].map(csvEscape).joined(separator: ","))
         }
@@ -4186,9 +4317,17 @@ final class UpdaterViewModel: ObservableObject {
                 "gatekeeperEnabled": gatekeeperEnabled as Any,
                 "xprotectEnabled": xprotectEnabled as Any,
                 "sipEnabled": sipEnabled as Any,
+                "timeMachineEnabled": timeMachineEnabled as Any,
+                "timeMachineDetail": timeMachineDetail,
                 "travelModePauseBatteryHotspot": pauseOnBatteryOrHotspot,
                 "quietHoursEnabled": quietHoursEnabled
             ],
+            "activeAgents": activeAgents.map { [
+                "label": $0.label,
+                "scope": $0.scope,
+                "isOrphaned": $0.isOrphaned,
+                "programPath": $0.programPath ?? ""
+            ] },
             "pinnedTeamIds": loadPinnedTeamIds(),
             "auditChecks": selfUpdateRows.map { [
                 "label": $0.label,
@@ -5271,6 +5410,84 @@ struct SoftActionButtonStyle: ButtonStyle {
     }
 }
 
+struct GradientRoundProgressBar: View {
+    let progress: Double?
+    let isNightMode: Bool
+    var height: CGFloat = 7
+
+    @State private var sweepPhase: CGFloat = -0.35
+
+    private var trackColor: Color {
+        isNightMode
+            ? Color(red: 0.16, green: 0.31, blue: 0.52).opacity(0.65)
+            : Color(red: 0.85, green: 0.93, blue: 1.00)
+    }
+
+    private var borderColor: Color {
+        isNightMode
+            ? Color(red: 0.28, green: 0.49, blue: 0.78).opacity(0.70)
+            : Color(red: 0.64, green: 0.82, blue: 0.98).opacity(0.85)
+    }
+
+    private var gradientFill: LinearGradient {
+        if isNightMode {
+            return LinearGradient(
+                colors: [
+                    Color(red: 0.32, green: 0.64, blue: 0.98),
+                    Color(red: 0.74, green: 0.89, blue: 1.00)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        } else {
+            return LinearGradient(
+                colors: [
+                    Color(red: 0.26, green: 0.58, blue: 0.96),
+                    Color(red: 0.08, green: 0.35, blue: 0.72)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(trackColor)
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(borderColor, lineWidth: 0.8)
+                    )
+
+                if let p = progress {
+                    let clamped = min(1.0, max(0.05, p))
+                    Capsule(style: .continuous)
+                        .fill(gradientFill)
+                        .frame(width: w * CGFloat(clamped))
+                        .animation(.easeOut(duration: 0.28), value: clamped)
+                } else {
+                    let pillW = max(w * 0.38, 36)
+                    Capsule(style: .continuous)
+                        .fill(gradientFill)
+                        .frame(width: pillW)
+                        .offset(x: sweepPhase * (w - pillW * 0.4))
+                        .onAppear {
+                            sweepPhase = -0.25
+                            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                                sweepPhase = 0.88
+                            }
+                        }
+                }
+            }
+            .clipShape(Capsule(style: .continuous))
+        }
+        .frame(height: height)
+    }
+}
+
 struct CubeFaceModifier: ViewModifier {
     let angle: Double
     let anchor: UnitPoint
@@ -6087,7 +6304,8 @@ struct DashboardView: View {
 
     @ViewBuilder
     private func appRowView(index: Int, item: DepItem, isCompact: Bool) -> some View {
-        Group {
+        let isRowUpdating = (vm.updatingId == item.id)
+        VStack(alignment: .leading, spacing: 6) {
             if isCompact {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 10) {
@@ -6125,6 +6343,21 @@ struct DashboardView: View {
                     appRowVersionLabel(item)
                     appRowActionButtons(item, compact: false)
                 }
+            }
+
+            if isRowUpdating {
+                HStack(spacing: 8) {
+                    GradientRoundProgressBar(
+                        progress: nil,
+                        isNightMode: vm.isNightMode,
+                        height: 6
+                    )
+                    Text("Installing...")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(vm.isNightMode ? Color(red: 0.74, green: 0.89, blue: 1.00) : Color(red: 0.08, green: 0.35, blue: 0.72))
+                }
+                .padding(.top, 1)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .padding(.horizontal, 16)
@@ -6456,15 +6689,85 @@ struct DashboardView: View {
         }
     }
 
-    private var auditCubeFace: some View {
+    @ViewBuilder
+    private func auditPostureTile(title: String, isActive: Bool?, detail: String, settingsUrl: String? = nil) -> some View {
+        let dotColor: Color = {
+            guard let ok = isActive else { return Color.secondary.opacity(0.45) }
+            return ok ? Color.green : Color.orange
+        }()
+        let statusLabel: String = {
+            guard let ok = isActive else { return "Checking" }
+            return ok ? "Active" : "Attention"
+        }()
+
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 9, height: 9)
+                .padding(.top, 4)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                    Text(statusLabel)
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(dotColor.opacity(0.16))
+                        )
+                        .foregroundStyle(isActive == true ? Color.green : (isActive == false ? Color.orange : Color.secondary))
+                }
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            if let urlStr = settingsUrl, isActive == false {
+                Button("Open…") {
+                    if let u = URL(string: urlStr) { NSWorkspace.shared.open(u) }
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(vm.isNightMode ? Color.white.opacity(0.03) : Color.black.opacity(0.025))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(dividerColor.opacity(0.65), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func auditCubeFace(width: CGFloat) -> some View {
         let exportTitle: String = {
             if auditExportJSON && auditExportCSV { return "Export JSON + CSV…" }
             if auditExportJSON { return "Export JSON…" }
             if auditExportCSV { return "Export CSV…" }
             return "Select a Format"
         }()
+        let activeAgents = vm.launchAgents.filter { $0.isEnabled }
+        let orphanedAgents = vm.launchAgents.filter { $0.isOrphaned }
+        let enabledStartup = vm.startupApps.filter { $0.isEnabled }
+        let passedCount = [
+            vm.firewallEnabled,
+            vm.stealthEnabled,
+            vm.fileVaultEnabled,
+            vm.gatekeeperEnabled,
+            vm.xprotectEnabled,
+            vm.sipEnabled,
+            vm.timeMachineEnabled
+        ].filter { $0 == true }.count
+        let useTwoCols = (width >= 760)
 
-        return ScrollView {
+        ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
                     Button {
@@ -6482,23 +6785,183 @@ struct DashboardView: View {
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Security & Patch Audit Export")
+                        Text("Mac Security & Patch Audit")
                             .font(.headline)
-                        Text("Choose JSON, CSV, or both formats to export a timestamped compliance snapshot.")
+                        Text("\(passedCount)/7 Mac security checks active · \(activeAgents.count) running agents · \(vm.items.count) apps")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+
+                    Button {
+                        vm.refreshSystemIndicators()
+                        vm.loadLaunchAgents()
+                        vm.loadStartupApps()
+                    } label: {
+                        Label(vm.isLoadingAgents ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingAgents)
                 }
 
+                // Card 1: Mac Security Posture + Time Machine
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .foregroundStyle(Color.accentColor)
+                        Text("Mac Security & Backup Posture (\(passedCount)/7)")
+                            .font(.subheadline.weight(.bold))
+                        Spacer()
+                    }
+
+                    if useTwoCols {
+                        Grid(alignment: .topLeading, horizontalSpacing: 10, verticalSpacing: 10) {
+                            GridRow {
+                                auditPostureTile(
+                                    title: "macOS Firewall",
+                                    isActive: vm.firewallEnabled,
+                                    detail: vm.firewallDetail,
+                                    settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+                                )
+                                auditPostureTile(
+                                    title: "Stealth Mode",
+                                    isActive: vm.stealthEnabled,
+                                    detail: vm.stealthDetail,
+                                    settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+                                )
+                            }
+                            GridRow {
+                                auditPostureTile(
+                                    title: "FileVault Encryption",
+                                    isActive: vm.fileVaultEnabled,
+                                    detail: vm.fileVaultDetail,
+                                    settingsUrl: "x-apple.systempreferences:com.apple.preference.security?FDE"
+                                )
+                                auditPostureTile(
+                                    title: "Gatekeeper",
+                                    isActive: vm.gatekeeperEnabled,
+                                    detail: vm.gatekeeperDetail
+                                )
+                            }
+                            GridRow {
+                                auditPostureTile(
+                                    title: "XProtect",
+                                    isActive: vm.xprotectEnabled,
+                                    detail: vm.xprotectDetail
+                                )
+                                auditPostureTile(
+                                    title: "System Integrity (SIP)",
+                                    isActive: vm.sipEnabled,
+                                    detail: vm.sipDetail
+                                )
+                            }
+                        }
+                        auditPostureTile(
+                            title: "Time Machine",
+                            isActive: vm.timeMachineEnabled,
+                            detail: vm.timeMachineDetail,
+                            settingsUrl: "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension"
+                        )
+                    } else {
+                        VStack(spacing: 8) {
+                            auditPostureTile(title: "macOS Firewall", isActive: vm.firewallEnabled, detail: vm.firewallDetail, settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall")
+                            auditPostureTile(title: "Stealth Mode", isActive: vm.stealthEnabled, detail: vm.stealthDetail, settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall")
+                            auditPostureTile(title: "FileVault Encryption", isActive: vm.fileVaultEnabled, detail: vm.fileVaultDetail, settingsUrl: "x-apple.systempreferences:com.apple.preference.security?FDE")
+                            auditPostureTile(title: "Gatekeeper", isActive: vm.gatekeeperEnabled, detail: vm.gatekeeperDetail)
+                            auditPostureTile(title: "XProtect", isActive: vm.xprotectEnabled, detail: vm.xprotectDetail)
+                            auditPostureTile(title: "System Integrity (SIP)", isActive: vm.sipEnabled, detail: vm.sipDetail)
+                            auditPostureTile(title: "Time Machine", isActive: vm.timeMachineEnabled, detail: vm.timeMachineDetail, settingsUrl: "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension")
+                        }
+                    }
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                // Card 2: Background Agents & Startup Items Summary
+                VStack(alignment: .leading, spacing: 10) {
+                    CenteredWrapLayout(spacing: 8, lineSpacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "gearshape.2.fill")
+                                .foregroundStyle(Color.accentColor)
+                            Text("Running Agents & Startup Summary")
+                                .font(.subheadline.weight(.bold))
+                        }
+                        Text("\(activeAgents.count) active agent(s)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        if !orphanedAgents.isEmpty {
+                            Text("\(orphanedAgents.count) orphaned")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        Text("· \(enabledStartup.count) startup item(s)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        Button("Agents…") {
+                            vm.showCubeFace(.agents)
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                        Button("Startup Apps…") {
+                            vm.showCubeFace(.myMac)
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    }
+
+                    Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+
+                    if vm.isLoadingAgents && activeAgents.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Scanning third-party LaunchAgents & LaunchDaemons...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if activeAgents.isEmpty {
+                        Text("No third-party background LaunchAgents or LaunchDaemons currently active.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(activeAgents.prefix(8)) { agent in
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(agent.isOrphaned ? Color.orange : Color.green)
+                                        .frame(width: 7, height: 7)
+                                    Text(agent.label)
+                                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Text(agent.isOrphaned ? "Orphaned · \(agent.scope)" : agent.scope)
+                                        .font(.caption2)
+                                        .foregroundStyle(agent.isOrphaned ? .orange : .secondary)
+                                }
+                            }
+                            if activeAgents.count > 8 {
+                                Text("+ \(activeAgents.count - 8) more active agent(s) — open Agents to inspect all")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.top, 2)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                // Card 3: Export Formats
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Export Formats")
-                        .font(.subheadline.weight(.semibold))
+                    Text("Export Compliance Snapshot")
+                        .font(.subheadline.weight(.bold))
 
                     Toggle(isOn: $auditExportJSON) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("JSON Report (.json)")
                                 .font(.subheadline.weight(.medium))
-                            Text("Full structured snapshot: macOS security posture, pinned Apple Team IDs, CVE audit checks & app inventory.")
+                            Text("Structured snapshot: 7 macOS posture probes, Time Machine, active agents, pinned Team IDs & app inventory.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -6525,7 +6988,7 @@ struct DashboardView: View {
                             Text("Included in Snapshot")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.secondary)
-                            Text("6 macOS posture checks · \(vm.selfUpdateRows.count) audit checks · \(vm.items.count) apps")
+                            Text("7 Mac security probes · \(activeAgents.count) active agents · \(vm.selfUpdateRows.count) audit checks · \(vm.items.count) apps")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -6898,10 +7361,39 @@ struct DashboardView: View {
                     }
                     .padding(.top, 4)
 
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "hand.raised.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                            Text("Privacy & Network Transparency")
+                                .font(.caption.weight(.bold))
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("• Zero Telemetry & Local Only: Xguard runs 100% locally with no analytics, tracking, or author servers. Logs, backups, Team IDs, and AES-256-GCM GitHub tokens stay strictly on your Mac.")
+                            Text("• Direct Provider Connections & Consent: To perform update checks and CVE audits, your Mac connects directly to Apple (gdmf.apple.com), Homebrew (formulae.brew.sh), app vendor feeds, GitHub Releases (api.github.com), and OSV.dev (api.osv.dev for public global npm package names/versions when npm is present). By using Xguard, you understand and consent to these technical requests.")
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: 560, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(vm.isNightMode ? Color.white.opacity(0.04) : Color.black.opacity(0.03))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(dividerColor.opacity(0.75), lineWidth: 1)
+                    )
+                    .padding(.top, 4)
+
                     Text("Pure native SwiftUI & Core Animation — zero background Electron/Node overhead.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .padding(.top, 6)
+                        .padding(.top, 4)
                 }
                 .padding(24)
                 .frame(maxWidth: 640)
@@ -7331,9 +7823,72 @@ struct DashboardView: View {
                 }
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                if let disk = vm.diskSpaceInfo {
+                    Rectangle()
+                        .fill(dividerColor)
+                        .frame(height: 1)
+
+                    storageUsageCard(disk)
+                }
             }
             .padding(20)
         }
+    }
+
+    @ViewBuilder
+    private func storageUsageCard(_ disk: DiskSpaceInfo) -> some View {
+        let barColors: [Color] = {
+            if disk.usedFraction >= 0.90 {
+                return [Color(red: 0.96, green: 0.34, blue: 0.26), Color(red: 0.78, green: 0.14, blue: 0.14)]
+            } else if disk.usedFraction >= 0.75 {
+                return [Color(red: 0.98, green: 0.66, blue: 0.18), Color(red: 0.86, green: 0.44, blue: 0.06)]
+            } else {
+                return [Color(red: 0.24, green: 0.78, blue: 0.44), Color(red: 0.09, green: 0.56, blue: 0.28)]
+            }
+        }()
+        let accentStatusColor: Color = disk.usedFraction >= 0.90 ? .red : (disk.usedFraction >= 0.75 ? .orange : .green)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "externaldrive.fill")
+                    .foregroundStyle(accentStatusColor)
+                Text("\(disk.volumeName) Storage")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                Text("\(disk.percentLabel) used · \(disk.availableLabel) free")
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(accentStatusColor)
+            }
+
+            GeometryReader { geo in
+                let w = max(geo.size.width, 1)
+                let fillW = max(w * CGFloat(min(1.0, max(0.03, disk.usedFraction))), 8)
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(vm.isNightMode ? Color.white.opacity(0.09) : Color.black.opacity(0.07))
+                    Capsule(style: .continuous)
+                        .fill(LinearGradient(colors: barColors, startPoint: .leading, endPoint: .trailing))
+                        .frame(width: fillW)
+                        .animation(.easeOut(duration: 0.3), value: disk.usedFraction)
+                }
+                .clipShape(Capsule(style: .continuous))
+            }
+            .frame(height: 10)
+
+            HStack {
+                Text("Used: \(disk.usedLabel) of \(disk.totalLabel)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("Available: \(disk.availableLabel)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
     }
 
     private func confirmDeleteLaunchAgent(_ agent: LaunchAgentEntry) {
@@ -7876,7 +8431,7 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var batchUpdateProgressBar: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
@@ -7888,18 +8443,20 @@ struct DashboardView: View {
                 if vm.batchUpdateTotal > 0 {
                     Text("\(vm.batchUpdateCurrent) / \(vm.batchUpdateTotal)")
                         .font(.system(.caption, design: .monospaced).weight(.bold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(vm.isNightMode ? Color(red: 0.74, green: 0.89, blue: 1.00) : Color(red: 0.08, green: 0.35, blue: 0.72))
                 }
             }
-            if vm.batchUpdateTotal > 0 {
-                ProgressView(value: Double(vm.batchUpdateCurrent), total: Double(max(vm.batchUpdateTotal, 1)))
-                    .progressViewStyle(.linear)
-                    .tint(Color.accentColor)
-            }
+            GradientRoundProgressBar(
+                progress: vm.batchUpdateTotal > 0
+                    ? Double(vm.batchUpdateCurrent) / Double(max(vm.batchUpdateTotal, 1))
+                    : nil,
+                isNightMode: vm.isNightMode,
+                height: 8
+            )
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(vm.isNightMode ? Color.accentColor.opacity(0.12) : Color.accentColor.opacity(0.08))
+        .background(vm.isNightMode ? Color(red: 0.16, green: 0.31, blue: 0.52).opacity(0.28) : Color(red: 0.85, green: 0.93, blue: 1.00).opacity(0.55))
     }
 
     var body: some View {
@@ -7952,7 +8509,7 @@ struct DashboardView: View {
                             .allowsHitTesting(vm.activeCubeFace == .updates)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else if vm.activeCubeFace == .audit {
-                        auditCubeFace
+                        auditCubeFace(width: geo.size.width)
                             .frame(width: geo.size.width, height: geo.size.height)
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .audit)
