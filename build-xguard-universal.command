@@ -518,6 +518,31 @@ enum AppFilterMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum AppSortMode: String, CaseIterable, Identifiable {
+    case outdatedFirst = "Outdated First"
+    case updatableFirst = "Xguard Updatable"
+    case manualFirst = "In-App / Website"
+    case alphabetical = "Sort A–Z"
+    var id: String { rawValue }
+}
+
+enum AgentRiskLevel: String, CaseIterable, Identifiable {
+    case suspicious = "SUSPECT"
+    case review = "REVIEW"
+    case orphaned = "ORPHANED"
+    case verified = "SIGNED"
+    case xguard = "XGUARD"
+    var id: String { rawValue }
+}
+
+enum AgentFilterMode: String, CaseIterable, Identifiable {
+    case all = "All"
+    case attention = "Suspect & Review"
+    case orphaned = "Orphaned"
+    case active = "Active"
+    var id: String { rawValue }
+}
+
 struct SelfUpdateAuditRow: Identifiable {
     let id = UUID()
     let label: String
@@ -560,6 +585,9 @@ struct LaunchAgentEntry: Identifiable {
     let isOrphaned: Bool
     let isSelfXguard: Bool
     let requiresAdmin: Bool
+    let riskLevel: AgentRiskLevel
+    let riskReason: String
+    let teamIdentifier: String?
 }
 
 struct StartupAppItem: Identifiable {
@@ -684,8 +712,19 @@ final class UpdaterViewModel: ObservableObject {
     @Published var activeBackupId: String? = nil
     @Published var backupStatusNote: String? = nil
     @Published var showAppManagementPrompt: Bool = false
+    @Published var appManagementConfirmed: Bool = UserDefaults.standard.bool(forKey: "XguardAppManagementPromptDone")
+    @Published var appManagementWarningNote: String? = nil
     @Published var isCompactHeader: Bool = UserDefaults.standard.bool(forKey: "XguardCompactHeader")
-    @Published var sortOutdatedFirst: Bool = (UserDefaults.standard.object(forKey: "XguardSortOutdatedFirst") as? Bool) ?? true
+    @Published var appSortMode: AppSortMode = {
+        if let raw = UserDefaults.standard.string(forKey: "XguardAppSortMode"),
+           let mode = AppSortMode(rawValue: raw) {
+            return mode
+        }
+        if let legacy = UserDefaults.standard.object(forKey: "XguardSortOutdatedFirst") as? Bool {
+            return legacy ? .outdatedFirst : .alphabetical
+        }
+        return .outdatedFirst
+    }()
     @Published var searchFocusTick: Int = 0
     @Published var batchUpdateCurrent: Int = 0
     @Published var batchUpdateTotal: Int = 0
@@ -701,7 +740,7 @@ final class UpdaterViewModel: ObservableObject {
     @Published var isLoadingAgents: Bool = false
     @Published var activeAgentId: String? = nil
     @Published var agentsStatusNote: String? = nil
-    @Published var showOrphanedAgentsOnly: Bool = false
+    @Published var agentFilterMode: AgentFilterMode = .all
     @Published var xRayReport: AppSecurityXRayReport? = nil
     @Published var isInspectingXRay: Bool = false
     @Published var dryRunPlan: DryRunPlanReport? = nil
@@ -722,8 +761,10 @@ final class UpdaterViewModel: ObservableObject {
     private let scheduledLogRelPath = "Library/Logs/sequoiaguard.log"
     private let nightModeStorageKey = "SequoiaGuardNightMode"
     private let compactHeaderStorageKey = "XguardCompactHeader"
+    private let appSortModeStorageKey = "XguardAppSortMode"
     private let sortOutdatedFirstStorageKey = "XguardSortOutdatedFirst"
     private let appMgmtPromptDoneKey = "XguardAppManagementPromptDone"
+    private let extractorRevisionKey = "XguardExtractorRevision"
     private let pinnedTeamsStorageKey = "XguardPinnedTeamIDs"
     private let disabledLoginItemsKey = "XguardDisabledLoginItemsV1"
     private let manualOnlyAppsStorageKey = "XguardManualOnlyAppsV1"
@@ -763,6 +804,23 @@ final class UpdaterViewModel: ObservableObject {
     func startAutoScanWatchers() {
         guard !autoWatchStarted else { return }
         autoWatchStarted = true
+
+        // Clear false archive extraction blacklists from older builds now that native UDIF/bsdtar handles compressed DMGs
+        if UserDefaults.standard.integer(forKey: extractorRevisionKey) < 2 {
+            var filteredReasons = manualOnlyReasons
+            var filteredUrls = manualOnlyUrls
+            for (k, reason) in manualOnlyReasons {
+                if reason.hasPrefix("Unsupported archive") || reason.hasPrefix("Installer format unsupported") || reason.hasPrefix("Could not extract vendor archive") {
+                    filteredReasons.removeValue(forKey: k)
+                    filteredUrls.removeValue(forKey: k)
+                }
+            }
+            manualOnlyReasons = filteredReasons
+            manualOnlyUrls = filteredUrls
+            UserDefaults.standard.set(filteredReasons, forKey: manualOnlyAppsStorageKey)
+            UserDefaults.standard.set(filteredUrls, forKey: manualOnlyUrlsStorageKey)
+            UserDefaults.standard.set(2, forKey: extractorRevisionKey)
+        }
 
         saveTravelPolicyEnv()
         let monitor = NWPathMonitor()
@@ -834,9 +892,10 @@ final class UpdaterViewModel: ObservableObject {
         UserDefaults.standard.set(isCompactHeader, forKey: compactHeaderStorageKey)
     }
 
-    func toggleSortOutdatedFirst() {
-        sortOutdatedFirst.toggle()
-        UserDefaults.standard.set(sortOutdatedFirst, forKey: sortOutdatedFirstStorageKey)
+    func setAppSortMode(_ mode: AppSortMode) {
+        appSortMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: appSortModeStorageKey)
+        UserDefaults.standard.set(mode == .outdatedFirst, forKey: sortOutdatedFirstStorageKey)
     }
 
     func requestSearchFocus() {
@@ -855,10 +914,10 @@ final class UpdaterViewModel: ObservableObject {
     func maybePresentAppManagementOnboarding() {
         guard !hasCheckedAppMgmtOnboarding else { return }
         hasCheckedAppMgmtOnboarding = true
-        guard !UserDefaults.standard.bool(forKey: appMgmtPromptDoneKey) else { return }
+        guard !appManagementConfirmed else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             guard let self = self else { return }
-            if !UserDefaults.standard.bool(forKey: self.appMgmtPromptDoneKey) {
+            if !self.appManagementConfirmed {
                 self.showAppManagementPrompt = true
             }
         }
@@ -867,8 +926,23 @@ final class UpdaterViewModel: ObservableObject {
     func dismissAppManagementPrompt(markDone: Bool) {
         if markDone {
             UserDefaults.standard.set(true, forKey: appMgmtPromptDoneKey)
+            appManagementConfirmed = true
+            appManagementWarningNote = nil
         }
         showAppManagementPrompt = false
+    }
+
+    func flagAppManagementBlockedIfNeeded(_ errorText: String?) {
+        let lower = (errorText ?? "").lowercased()
+        guard lower.contains("operation not permitted") || lower.contains("permission denied") || lower.contains("not permitted") else { return }
+        DispatchQueue.main.async {
+            self.appManagementConfirmed = false
+            UserDefaults.standard.set(false, forKey: self.appMgmtPromptDoneKey)
+            self.appManagementWarningNote = "macOS blocked editing an app bundle — enable Xguard under Privacy & Security → App Management."
+            if !self.showAppManagementPrompt {
+                self.showAppManagementPrompt = true
+            }
+        }
     }
 
     func toggleAutoPruneBackups() {
@@ -983,10 +1057,31 @@ final class UpdaterViewModel: ObservableObject {
     }
 
     private func itemSortPriority(_ item: DepItem) -> Int {
-        if item.isOutdated && !item.isPinned && item.brokenReason == nil { return 0 }
-        if item.brokenReason != nil { return 1 }
-        if item.isPinned && item.isOutdated { return 2 }
-        return 3
+        switch appSortMode {
+        case .outdatedFirst:
+            if item.isOutdated && !item.isPinned && item.brokenReason == nil { return 0 }
+            if item.brokenReason != nil { return 1 }
+            if item.isPinned && item.isOutdated { return 2 }
+            return 3
+        case .updatableFirst:
+            if item.brokenReason != nil { return 5 }
+            if canShowUpdateButton(item) {
+                if item.isOutdated && !item.isPinned { return 0 }
+                if item.isPinned { return 2 }
+                return 1
+            }
+            return manualUpdateReason(for: item) != nil ? 3 : 4
+        case .manualFirst:
+            if item.brokenReason != nil { return 5 }
+            if manualUpdateReason(for: item) != nil {
+                return item.isOutdated ? 0 : 1
+            }
+            if hasUnknownVersion(item) { return 2 }
+            if canShowUpdateButton(item) && item.isOutdated { return 3 }
+            return 4
+        case .alphabetical:
+            return 0
+        }
     }
 
     var filteredItems: [DepItem] {
@@ -1011,7 +1106,7 @@ final class UpdaterViewModel: ObservableObject {
                 || item.installedVersion.lowercased().contains(q)
                 || item.latestVersion.lowercased().contains(q)
         }
-        guard sortOutdatedFirst else {
+        if appSortMode == .alphabetical {
             return matched.sorted { $0.name.lowercased() < $1.name.lowercased() }
         }
         return matched.sorted { a, b in
@@ -2342,12 +2437,81 @@ final class UpdaterViewModel: ObservableObject {
         return item.isOutdated
     }
 
-    private func isAppCurrentlyRunning(at appPath: String) -> Bool {
-        guard let bid = readRawPlistDict(atPath: appPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String,
-              !bid.isEmpty else {
-            return false
+    private func runningAppsForPath(_ appPath: String) -> [NSRunningApplication] {
+        var matched: [NSRunningApplication] = []
+        var seenPids = Set<pid_t>()
+        if let bid = readRawPlistDict(atPath: appPath + "/Contents/Info.plist")?["CFBundleIdentifier"] as? String,
+           !bid.isEmpty {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
+                if seenPids.insert(app.processIdentifier).inserted {
+                    matched.append(app)
+                }
+            }
         }
-        return !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty
+        let normTarget = URL(fileURLWithPath: appPath).standardizedFileURL.path
+        for app in NSWorkspace.shared.runningApplications {
+            if let bUrl = app.bundleURL?.standardizedFileURL.path, bUrl == normTarget {
+                if seenPids.insert(app.processIdentifier).inserted {
+                    matched.append(app)
+                }
+            }
+        }
+        return matched
+    }
+
+    private func isAppCurrentlyRunning(at appPath: String) -> Bool {
+        return !runningAppsForPath(appPath).isEmpty
+    }
+
+    private func quitRunningApplications(_ apps: [NSRunningApplication], timeout: TimeInterval = 2.8) {
+        guard !apps.isEmpty else { return }
+        DispatchQueue.main.async {
+            for app in apps where !app.isTerminated {
+                _ = app.terminate()
+            }
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if apps.allSatisfy({ $0.isTerminated }) {
+                break
+            }
+            usleep(120_000)
+        }
+    }
+
+    private func relaunchAppBundle(at appPath: String) {
+        guard FileManager.default.fileExists(atPath: appPath) else { return }
+        DispatchQueue.main.async {
+            let url = URL(fileURLWithPath: appPath)
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = false
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+        }
+    }
+
+    private func promptQuitRunningApps(_ runningList: [(item: DepItem, path: String, apps: [NSRunningApplication])]) -> (proceed: Bool, shouldQuit: Bool) {
+        guard !runningList.isEmpty else { return (true, false) }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        if runningList.count == 1, let single = runningList.first {
+            alert.messageText = "\(single.item.name) is currently running"
+            alert.informativeText = "Updating an open app (especially browsers or Electron apps) can cause helper mismatches or keep the previous version active until restarted.\n\nQuit \(single.item.name), install the update, and relaunch it automatically?"
+            alert.addButton(withTitle: "Quit & Update")
+            alert.addButton(withTitle: "Update Anyway")
+            alert.addButton(withTitle: "Cancel")
+        } else {
+            let previewNames = runningList.prefix(6).map { "• " + $0.item.name }.joined(separator: "\n")
+            let extra = runningList.count > 6 ? "\n• ...and \(runningList.count - 6) more" : ""
+            alert.messageText = "\(runningList.count) open app(s) detected"
+            alert.informativeText = "\(previewNames)\(extra)\n\nUpdating running apps can cause helper/extension mismatches or keep the previous version loaded until restarted.\n\nQuit these open apps before updating and relaunch them afterward?"
+            alert.addButton(withTitle: "Quit Open Apps & Update")
+            alert.addButton(withTitle: "Update Anyway")
+            alert.addButton(withTitle: "Cancel")
+        }
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn { return (true, true) }
+        if resp == .alertSecondButtonReturn { return (true, false) }
+        return (false, false)
     }
 
     private func refreshUpdatedItem(id: String, targetAppPath: String?) {
@@ -2415,13 +2579,34 @@ final class UpdaterViewModel: ObservableObject {
             return
         }
 
+        var appsToQuit: [NSRunningApplication] = []
+        var relaunchTargetAfterUpdate: String? = nil
+        if let appPath = item.appPath {
+            let running = runningAppsForPath(appPath)
+            if !running.isEmpty {
+                let decision = promptQuitRunningApps([(item: item, path: appPath, apps: running)])
+                guard decision.proceed else {
+                    statusMessage = "Cancelled update for \(item.name) (app still open)."
+                    return
+                }
+                if decision.shouldQuit {
+                    appsToQuit = running
+                    relaunchTargetAfterUpdate = appPath
+                }
+            }
+        }
+
         isUpdating = true
         updatingId = item.id
         failedIds.remove(item.id)
-        statusMessage = "Updating only \(item.name)..."
+        statusMessage = appsToQuit.isEmpty ? "Updating only \(item.name)..." : "Quitting \(item.name) & updating..."
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+
+            if !appsToQuit.isEmpty {
+                self.quitRunningApplications(appsToQuit)
+            }
 
             if let dl = item.downloadUrl, let targetPath = item.appPath {
                 let stagedRes = self.stageSparkleUpdate(item: item, downloadUrl: dl, targetAppPath: targetPath)
@@ -2430,14 +2615,20 @@ final class UpdaterViewModel: ObservableObject {
                 if let staged = stagedRes.staged {
                     defer { try? FileManager.default.removeItem(atPath: staged.tmpDir) }
                     let direct = self.tryDirectUserReplace(newAppPath: staged.newAppPath, targetAppPath: staged.targetAppPath)
-                    let runningSuffix = self.isAppCurrentlyRunning(at: targetPath) ? " (relaunch \(item.name) to switch to new version)" : ""
+                    let stillRunning = self.isAppCurrentlyRunning(at: targetPath)
+                    let runningSuffix = stillRunning ? " (relaunch \(item.name) to switch to new version)" : ""
                     if direct.ok {
-                        finalRes = (true, "Updated \(item.name) cleanly (0 prompts)\(runningSuffix).")
+                        let relaunchedNote = (relaunchTargetAfterUpdate != nil && !stillRunning) ? " · relaunched" : ""
+                        finalRes = (true, "Updated \(item.name) cleanly (0 prompts)\(runningSuffix)\(relaunchedNote).")
                     } else {
                         let batchRes = self.replaceAppsBatchWithOsascript([staged])
-                        finalRes = batchRes.succeededIds.contains(item.id)
-                            ? (true, "Updated \(item.name) (ownership repaired for 0-prompt future updates)\(runningSuffix).")
-                            : (false, batchRes.message)
+                        if batchRes.succeededIds.contains(item.id) {
+                            let relaunchedNote = (relaunchTargetAfterUpdate != nil && !self.isAppCurrentlyRunning(at: targetPath)) ? " · relaunched" : ""
+                            finalRes = (true, "Updated \(item.name) (ownership repaired for 0-prompt future updates)\(runningSuffix)\(relaunchedNote).")
+                        } else {
+                            self.flagAppManagementBlockedIfNeeded(direct.error)
+                            finalRes = (false, batchRes.message)
+                        }
                     }
                 } else {
                     finalRes = (false, stagedRes.error ?? "Failed preparing update for \(item.name).")
@@ -2446,6 +2637,9 @@ final class UpdaterViewModel: ObservableObject {
                     self.logOutput += "\n[\(item.manager)] \(item.name): \(finalRes.message)\n"
                     if finalRes.ok {
                         self.refreshUpdatedItem(id: item.id, targetAppPath: targetPath)
+                        if let rPath = relaunchTargetAfterUpdate {
+                            self.relaunchAppBundle(at: rPath)
+                        }
                     } else {
                         self.failedIds.insert(item.id)
                         if let mReason = learnedManualReason {
@@ -2477,9 +2671,13 @@ final class UpdaterViewModel: ObservableObject {
                 self.logOutput += "\n$ \(cmd)\n\(combined)\n"
                 if res.status == 0 {
                     self.refreshUpdatedItem(id: item.id, targetAppPath: item.appPath)
+                    if let rPath = relaunchTargetAfterUpdate {
+                        self.relaunchAppBundle(at: rPath)
+                    }
                     self.statusMessage = "Updated \(item.name)."
                 } else {
                     self.failedIds.insert(item.id)
+                    self.flagAppManagementBlockedIfNeeded(combined)
                     self.statusMessage = "Update notice for \(item.name) — try Official Website or Open."
                 }
                 self.isUpdating = false
@@ -2514,7 +2712,13 @@ final class UpdaterViewModel: ObservableObject {
             try? fm.moveItem(atPath: backupPath, toPath: targetAppPath)
             return (false, cpRes.stderr.isEmpty ? "ditto failed" : cpRes.stderr)
         } catch {
-            return (false, error.localizedDescription)
+            let errDesc = error.localizedDescription
+            if errDesc.lowercased().contains("operation not permitted") || (error as NSError).code == NSFileWriteNoPermissionError {
+                DispatchQueue.main.async {
+                    self.appManagementWarningNote = "Enable App Management permission so Xguard can update apps without repeated prompts."
+                }
+            }
+            return (false, errDesc)
         }
     }
 
@@ -2582,10 +2786,18 @@ final class UpdaterViewModel: ObservableObject {
         return (succeeded, "Updated \(succeeded.count)/\(batch.count) protected app(s) with 1 admin prompt (\(names)).")
     }
 
+    private func isRealNonSymlinkDirectory(atPath path: String) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let ftype = attrs[.type] as? FileAttributeType else {
+            return false
+        }
+        return ftype == .typeDirectory
+    }
+
     private func findAppBundle(inside rootDir: String, preferredName: String, maxDepth: Int = 3) -> String? {
         let fm = FileManager.default
         let direct = rootDir + "/" + preferredName
-        if fm.fileExists(atPath: direct) { return direct }
+        if fm.fileExists(atPath: direct) && isRealNonSymlinkDirectory(atPath: direct) { return direct }
         var queue: [(dir: String, depth: Int)] = [(rootDir, 0)]
         var fallbackApp: String? = nil
         while !queue.isEmpty {
@@ -2594,18 +2806,15 @@ final class UpdaterViewModel: ObservableObject {
             for entry in entries {
                 if entry.hasPrefix(".") || entry == "__MACOSX" { continue }
                 let full = cur.dir + "/" + entry
-                if entry == preferredName {
+                if entry == preferredName && isRealNonSymlinkDirectory(atPath: full) {
                     return full
                 }
-                if entry.hasSuffix(".app") {
+                if entry.hasSuffix(".app") && isRealNonSymlinkDirectory(atPath: full) {
                     if fallbackApp == nil { fallbackApp = full }
                     continue
                 }
-                if cur.depth < maxDepth {
-                    var isDir: ObjCBool = false
-                    if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue {
-                        queue.append((full, cur.depth + 1))
-                    }
+                if cur.depth < maxDepth && isRealNonSymlinkDirectory(atPath: full) {
+                    queue.append((full, cur.depth + 1))
                 }
             }
         }
@@ -2626,14 +2835,66 @@ final class UpdaterViewModel: ObservableObject {
                 }
                 if cur.depth < maxDepth {
                     let full = cur.dir + "/" + entry
-                    var isDir: ObjCBool = false
-                    if fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue, !lower.hasSuffix(".app") {
+                    if isRealNonSymlinkDirectory(atPath: full) && !lower.hasSuffix(".app") {
                         queue.append((full, cur.depth + 1))
                     }
                 }
             }
         }
         return false
+    }
+
+    private func hasUdifKolyTrailer(atPath path: String) -> Bool {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return false }
+        defer { fh.closeFile() }
+        let size = fh.seekToEndOfFile()
+        guard size >= 512 else { return false }
+        fh.seek(toFileOffset: size - 512)
+        let magic = fh.readData(ofLength: 4)
+        return magic.count == 4 && String(data: magic, encoding: .ascii) == "koly"
+    }
+
+    private func parseHdiutilMountPoint(from output: String) -> String? {
+        guard let xmlStart = output.range(of: "<?xml") else { return nil }
+        let xmlString = String(output[xmlStart.lowerBound...])
+        guard let data = xmlString.data(using: .utf8),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let entities = plist["system-entities"] as? [[String: Any]] else {
+            return nil
+        }
+        let points = entities.compactMap { $0["mount-point"] as? String }.filter { !$0.isEmpty }
+        if let appVol = points.first(where: { mp in
+            let contents = (try? FileManager.default.contentsOfDirectory(atPath: mp)) ?? []
+            return contents.contains(where: { $0.hasSuffix(".app") || $0.lowercased().hasSuffix(".pkg") })
+        }) {
+            return appVol
+        }
+        return points.first
+    }
+
+    private func mountDmgSilently(dmgPath: String, tmpDir: String) -> (mountPoint: String?, convertedImage: String?, error: String?) {
+        let attachCmd = "printf 'Y\\nY\\n' | /usr/bin/hdiutil attach -nobrowse -readonly -noverify -noautoopen -plist " + shellEscape(dmgPath) + " 2>&1"
+        let res1 = runShell(attachCmd)
+        if res1.status == 0, let mp1 = parseHdiutilMountPoint(from: res1.stdout) {
+            return (mp1, nil, nil)
+        }
+
+        // Retry after converting quirky/compressed UDIF images (zlib/bzip2/lzfse/ADC) via native hdiutil convert
+        let convertedBase = tmpDir + "/converted"
+        let convRes = runShell("/usr/bin/hdiutil convert " + shellEscape(dmgPath) + " -format UDTO -o " + shellEscape(convertedBase) + " >/dev/null 2>&1")
+        let cdrPath = convertedBase + ".cdr"
+        if convRes.status == 0 && FileManager.default.fileExists(atPath: cdrPath) {
+            let attachCmd2 = "printf 'Y\\nY\\n' | /usr/bin/hdiutil attach -nobrowse -readonly -noverify -noautoopen -plist " + shellEscape(cdrPath) + " 2>&1"
+            let res2 = runShell(attachCmd2)
+            if res2.status == 0, let mp2 = parseHdiutilMountPoint(from: res2.stdout) {
+                return (mp2, cdrPath, nil)
+            }
+        }
+        let conciseErr = res1.stdout.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("<?xml") && !$0.hasPrefix("<") }
+            .last ?? "hdiutil attach failed (exit \(res1.status))"
+        return (nil, FileManager.default.fileExists(atPath: cdrPath) ? cdrPath : nil, conciseErr)
     }
 
     private func stageSparkleUpdate(item: DepItem, downloadUrl: String, targetAppPath: String) -> (staged: StagedAppUpdate?, error: String?, manualOnlyReason: String?) {
@@ -2679,36 +2940,85 @@ final class UpdaterViewModel: ObservableObject {
 
         let extractDir = tmpDir + "/extracted"
         try? fm.createDirectory(atPath: extractDir, withIntermediateDirectories: true)
-        var mountedDmg = false
+        var mountedDmgPoint: String? = nil
+        var convertedDmgPath: String? = nil
         defer {
-            if mountedDmg {
-                _ = runShell("/usr/bin/hdiutil detach " + shellEscape(extractDir) + " -quiet -force >/dev/null 2>&1 || true")
+            if let mp = mountedDmgPoint {
+                _ = runShell("/usr/bin/hdiutil detach " + shellEscape(mp) + " -quiet -force >/dev/null 2>&1 || true")
+            }
+            if let conv = convertedDmgPath {
+                try? fm.removeItem(atPath: conv)
             }
         }
 
         let fileType = runShell("file -b " + shellEscape(archivePath)).stdout.lowercased()
-        let lowerUrl = downloadUrl.lowercased()
+        let urlPathLower = url.path.lowercased()
+        let urlExt = url.pathExtension.lowercased()
+        let isUdifDmg = hasUdifKolyTrailer(atPath: archivePath)
+            || urlExt == "dmg"
+            || fileType.contains("disk image")
+            || fileType.contains("udif")
+            || fileType.contains("apple_driver")
+        let isPkgFile = urlExt == "pkg" || urlExt == "mpkg" || fileType.contains("xar archive")
+        let isZipFile = urlExt == "zip" || fileType.contains("zip archive")
+        let isTarArchive = fileType.contains("tar archive")
+            || urlPathLower.hasSuffix(".tar.xz") || urlExt == "txz"
+            || urlPathLower.hasSuffix(".tar.bz2") || urlExt == "tbz2" || urlExt == "tbz"
+            || urlPathLower.hasSuffix(".tar.gz") || urlExt == "tgz"
+            || urlExt == "tar"
+
+        var inspectRoot = extractDir
+
         if fileType.contains("html") || fileType.contains("ascii text") || fileType.contains("utf-8 text") {
             return (nil, "\(name) download link returned a webpage — update via Official Website or inside the app.", "Vendor serves a download webpage — use Official Website or Open")
-        } else if fileType.contains("zip") || lowerUrl.hasSuffix(".zip") {
-            let unz = runShell("ditto -xk " + shellEscape(archivePath) + " " + shellEscape(extractDir))
-            guard unz.status == 0 else {
-                return (nil, "Failed extracting \(name) zip.", "Could not extract vendor archive — update via Official Website or Open")
+        } else if isPkgFile {
+            return (nil, "\(name) uses a .pkg installer — update via Official Website or inside the app.", "Uses a .pkg installer — update via Official Website or inside the app")
+        } else if isUdifDmg {
+            let dmgPath = tmpDir + "/update.dmg"
+            try? fm.moveItem(atPath: archivePath, toPath: dmgPath)
+            let mountRes = mountDmgSilently(dmgPath: dmgPath, tmpDir: tmpDir)
+            convertedDmgPath = mountRes.convertedImage
+            if let mp = mountRes.mountPoint {
+                mountedDmgPoint = mp
+                inspectRoot = mp
+            } else {
+                // Rare fallback if a .dmg download actually wrapped a zip or tar archive
+                let dittoTry = runShell("ditto -xk " + shellEscape(dmgPath) + " " + shellEscape(extractDir))
+                if dittoTry.status != 0 {
+                    let bsdtarTry = runShell("/usr/bin/tar -xf " + shellEscape(dmgPath) + " -C " + shellEscape(extractDir))
+                    guard bsdtarTry.status == 0 else {
+                        let detail = mountRes.error ?? "Failed opening disk image"
+                        return (nil, "Failed opening \(name) installer image (\(detail)).", "Disk image format unsupported — update via Official Website or Open")
+                    }
+                }
             }
-        } else if fileType.contains("xz") || fileType.contains("bzip2") || fileType.contains("gzip") || fileType.contains("tar archive")
-                    || lowerUrl.hasSuffix(".tar.xz") || lowerUrl.hasSuffix(".txz")
-                    || lowerUrl.hasSuffix(".tar.bz2") || lowerUrl.hasSuffix(".tbz2") || lowerUrl.hasSuffix(".tbz")
-                    || lowerUrl.hasSuffix(".tar.gz") || lowerUrl.hasSuffix(".tgz") {
+        } else if isZipFile {
+            let unz = runShell("ditto -xk " + shellEscape(archivePath) + " " + shellEscape(extractDir))
+            if unz.status != 0 {
+                let unzipFallback = runShell("/usr/bin/unzip -qq -o " + shellEscape(archivePath) + " -d " + shellEscape(extractDir))
+                if unzipFallback.status != 0 {
+                    let tarFallback = runShell("/usr/bin/tar -xf " + shellEscape(archivePath) + " -C " + shellEscape(extractDir))
+                    guard tarFallback.status == 0 else {
+                        return (nil, "Failed extracting \(name) zip.", "Could not extract vendor archive — update via Official Website or Open")
+                    }
+                }
+            }
+        } else if isTarArchive || fileType.contains("xz") || fileType.contains("bzip2") || fileType.contains("gzip") {
             let untar = runShell("/usr/bin/tar -xf " + shellEscape(archivePath) + " -C " + shellEscape(extractDir))
-            guard untar.status == 0 else {
-                return (nil, "Failed extracting \(name) tar archive.", "Unsupported archive layout — update via Official Website or Open")
+            if untar.status != 0 {
+                let dittoFallback = runShell("ditto -xk " + shellEscape(archivePath) + " " + shellEscape(extractDir))
+                guard dittoFallback.status == 0 else {
+                    return (nil, "Failed extracting \(name) archive.", "Unsupported archive layout — update via Official Website or Open")
+                }
             }
         } else {
             let dmgPath = tmpDir + "/update.dmg"
             try? fm.moveItem(atPath: archivePath, toPath: dmgPath)
-            let mnt = runShell("yes | /usr/bin/hdiutil attach -nobrowse -readonly -quiet -mountpoint " + shellEscape(extractDir) + " " + shellEscape(dmgPath) + " >/dev/null 2>&1")
-            if mnt.status == 0 {
-                mountedDmg = true
+            let mountRes = mountDmgSilently(dmgPath: dmgPath, tmpDir: tmpDir)
+            convertedDmgPath = mountRes.convertedImage
+            if let mp = mountRes.mountPoint {
+                mountedDmgPoint = mp
+                inspectRoot = mp
             } else {
                 let unz = runShell("ditto -xk " + shellEscape(dmgPath) + " " + shellEscape(extractDir))
                 if unz.status != 0 {
@@ -2722,9 +3032,9 @@ final class UpdaterViewModel: ObservableObject {
 
         let bundleName = URL(fileURLWithPath: targetAppPath).lastPathComponent
         let sourceAppPath: String
-        if let foundApp = findAppBundle(inside: extractDir, preferredName: bundleName, maxDepth: 3) {
+        if let foundApp = findAppBundle(inside: inspectRoot, preferredName: bundleName, maxDepth: 3) {
             sourceAppPath = foundApp
-        } else if containsPkgInstaller(inside: extractDir, maxDepth: 2) {
+        } else if containsPkgInstaller(inside: inspectRoot, maxDepth: 2) {
             return (nil, "\(name) uses a .pkg installer — update via Official Website or inside the app.", "Uses a .pkg installer — update via Official Website or inside the app")
         } else {
             return (nil, "No .app bundle found inside \(name) archive.", "No .app bundle in download — update inside the app (Open) or via Official Website")
@@ -2804,6 +3114,27 @@ final class UpdaterViewModel: ObservableObject {
             }
         }
 
+        let runningTargets: [(item: DepItem, path: String, apps: [NSRunningApplication])] = targets.compactMap { t in
+            guard let p = t.appPath else { return nil }
+            let running = runningAppsForPath(p)
+            return running.isEmpty ? nil : (t, p, running)
+        }
+        var appsToQuitBatch: [NSRunningApplication] = []
+        var relaunchPathsAfterBatch: [String: String] = [:]
+        if !runningTargets.isEmpty {
+            let decision = promptQuitRunningApps(runningTargets)
+            guard decision.proceed else {
+                statusMessage = "Cancelled Update All (open apps remain untouched)."
+                return
+            }
+            if decision.shouldQuit {
+                for entry in runningTargets {
+                    appsToQuitBatch.append(contentsOf: entry.apps)
+                    relaunchPathsAfterBatch[entry.item.id] = entry.path
+                }
+            }
+        }
+
         isUpdating = true
         batchUpdateTotal = targets.count
         batchUpdateCurrent = 0
@@ -2812,7 +3143,11 @@ final class UpdaterViewModel: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            if !appsToQuitBatch.isEmpty {
+                self.quitRunningApplications(appsToQuitBatch)
+            }
             var okCount = 0
+            var succeededIds = Set<String>()
             var needsAdmin: [StagedAppUpdate] = []
             defer {
                 for entry in needsAdmin {
@@ -2848,15 +3183,20 @@ final class UpdaterViewModel: ObservableObject {
                     if direct.ok {
                         try? FileManager.default.removeItem(atPath: staged.tmpDir)
                         okCount += 1
+                        succeededIds.insert(item.id)
                         DispatchQueue.main.async {
                             self.logOutput += "\n[\(item.manager)] Updated \(item.name) cleanly (0 prompts)."
                         }
                     } else {
+                        self.flagAppManagementBlockedIfNeeded(direct.error)
                         needsAdmin.append(staged)
                     }
                 } else if item.manager == "Mac App Store", let masId = item.masId {
                     let res = self.runShell("mas upgrade \(masId)")
-                    if res.status == 0 { okCount += 1 }
+                    if res.status == 0 {
+                        okCount += 1
+                        succeededIds.insert(item.id)
+                    }
                     DispatchQueue.main.async {
                         self.logOutput += "\n[App Store] \(item.name): exit \(res.status)"
                     }
@@ -2865,7 +3205,12 @@ final class UpdaterViewModel: ObservableObject {
                         ? "brew upgrade --cask " + self.shellEscape(item.name)
                         : "brew upgrade " + self.shellEscape(item.name)
                     let res = self.runShell(cmd)
-                    if res.status == 0 { okCount += 1 }
+                    if res.status == 0 {
+                        okCount += 1
+                        succeededIds.insert(item.id)
+                    } else {
+                        self.flagAppManagementBlockedIfNeeded(res.stderr)
+                    }
                     DispatchQueue.main.async {
                         self.logOutput += "\n$ \(cmd)\n\(res.stdout)\n\(res.stderr)"
                     }
@@ -2881,6 +3226,7 @@ final class UpdaterViewModel: ObservableObject {
                 }
                 let batchRes = self.replaceAppsBatchWithOsascript(needsAdmin)
                 okCount += batchRes.succeededIds.count
+                succeededIds.formUnion(batchRes.succeededIds)
                 DispatchQueue.main.async {
                     self.logOutput += "\n[Batch Install] \(batchRes.message)"
                 }
@@ -2892,6 +3238,9 @@ final class UpdaterViewModel: ObservableObject {
                 self.batchUpdateCurrent = 0
                 self.batchUpdateTotal = 0
                 self.batchUpdateLabel = ""
+                for (itemId, rPath) in relaunchPathsAfterBatch where succeededIds.contains(itemId) {
+                    self.relaunchAppBundle(at: rPath)
+                }
                 let manualSuffix = skippedManualCount > 0
                     ? " · \(skippedManualCount) app(s) require in-app or website update"
                     : ""
@@ -4129,6 +4478,137 @@ final class UpdaterViewModel: ObservableObject {
     }
 
     // MARK: - LaunchAgents & Login Helpers Inspector
+    private func inspectAgentBinarySignature(at path: String, cache: inout [String: (signed: Bool, valid: Bool, teamId: String?, authority: String?)]) -> (signed: Bool, valid: Bool, teamId: String?, authority: String?) {
+        if let cached = cache[path] {
+            return cached
+        }
+        let verifyRes = runShell("/usr/bin/codesign --verify " + shellEscape(path) + " >/dev/null 2>&1")
+        let dvRes = runShell("/usr/bin/codesign -dv --verbose=4 " + shellEscape(path) + " 2>&1 || true")
+        let out = dvRes.stdout + "\n" + dvRes.stderr
+        if out.contains("code object is not signed at all") {
+            let val = (false, false, Optional<String>.none, Optional<String>.none)
+            cache[path] = val
+            return val
+        }
+        var teamId: String? = nil
+        var authority: String? = nil
+        for line in out.components(separatedBy: .newlines) {
+            if line.hasPrefix("TeamIdentifier="), teamId == nil {
+                let raw = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty { teamId = raw }
+            } else if line.hasPrefix("Authority="), authority == nil {
+                authority = String(line.dropFirst("Authority=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let val = (true, verifyRes.status == 0, teamId, authority)
+        cache[path] = val
+        return val
+    }
+
+    private func assessLaunchAgentRisk(
+        label: String,
+        programPath: String?,
+        programArgs: [String],
+        isOrphaned: Bool,
+        isSelfXguard: Bool,
+        sigCache: inout [String: (signed: Bool, valid: Bool, teamId: String?, authority: String?)]
+    ) -> (level: AgentRiskLevel, reason: String, teamId: String?) {
+        if isSelfXguard {
+            return (.xguard, "Xguard scheduled updater", nil)
+        }
+        if isOrphaned {
+            if let p = programPath, p.contains(".app/") {
+                return (.orphaned, "Orphaned — parent .app missing on disk", nil)
+            }
+            return (.orphaned, "Orphaned — target binary missing on disk", nil)
+        }
+
+        let fm = FileManager.default
+        guard let rawProg = programPath, !rawProg.isEmpty else {
+            return (.review, "No Program or ProgramArguments path declared", nil)
+        }
+        let lowerProg = rawProg.lowercased()
+        let execName = URL(fileURLWithPath: rawProg).lastPathComponent.lowercased()
+        let shellRunners: Set<String> = ["sh", "bash", "zsh", "dash", "fish", "python", "python3", "perl", "ruby", "osascript", "node", "env"]
+        let isScriptRunner = shellRunners.contains(execName)
+
+        // Check target script if agent launches an interpreter
+        var scriptPath: String? = nil
+        var hasInlineSuspiciousCmd = false
+        if isScriptRunner && programArgs.count > 1 {
+            let joinedArgs = programArgs.dropFirst().joined(separator: " ").lowercased()
+            if joinedArgs.contains("curl ") || joinedArgs.contains("wget ") || joinedArgs.contains("base64") || joinedArgs.contains("/dev/tcp") || joinedArgs.contains("nc ") {
+                hasInlineSuspiciousCmd = true
+            }
+            for arg in programArgs.dropFirst() {
+                if arg == "env" || arg.hasPrefix("-") { continue }
+                if arg.hasPrefix("/") || arg.hasPrefix("~") {
+                    scriptPath = arg
+                    break
+                }
+            }
+        }
+
+        let checkPath = scriptPath ?? rawProg
+        let lowerCheck = checkPath.lowercased()
+        let checkMissing = scriptPath != nil && !fm.fileExists(atPath: checkPath)
+        if checkMissing {
+            return (.orphaned, "Orphaned — target script missing on disk", nil)
+        }
+
+        let inTempOrDownloads = lowerCheck.hasPrefix("/tmp/")
+            || lowerCheck.hasPrefix("/private/tmp/")
+            || lowerCheck.hasPrefix("/var/tmp/")
+            || lowerCheck.contains("/downloads/")
+            || lowerCheck.contains("/desktop/")
+            || lowerCheck.contains("/users/shared/")
+        let pathComponents = URL(fileURLWithPath: checkPath).pathComponents
+        let inHiddenDir = pathComponents.contains { $0.hasPrefix(".") && $0 != "." && $0 != ".." }
+
+        if hasInlineSuspiciousCmd {
+            return (.suspicious, "Inline shell/network command via \(execName)", nil)
+        }
+        if inTempOrDownloads {
+            return (.suspicious, "Runs from Temp/Downloads/Shared location", nil)
+        }
+        if inHiddenDir && !lowerCheck.contains("/.homebrew") {
+            return (.suspicious, "Executable inside hidden dot-directory", nil)
+        }
+        if isScriptRunner {
+            let scriptName = scriptPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "inline"
+            return (.review, "Script runner (\(execName): \(scriptName)) — verify source", nil)
+        }
+
+        let sig = inspectAgentBinarySignature(at: rawProg, cache: &sigCache)
+        if !sig.signed {
+            return (.suspicious, "Unsigned executable — verify origin", nil)
+        }
+        if !sig.valid {
+            return (.suspicious, "Modified or invalid code signature", sig.teamId)
+        }
+        let team = sig.teamId ?? ""
+        if team == "not set" || (team.isEmpty && !(sig.authority ?? "").contains("Apple")) {
+            return (.review, "Ad-hoc signed — no Apple Developer Team ID", "not set")
+        }
+
+        let trustedPrefix = lowerProg.hasPrefix("/applications/")
+            || lowerProg.hasPrefix("/library/")
+            || lowerProg.hasPrefix("/system/")
+            || lowerProg.hasPrefix("/usr/")
+            || lowerProg.hasPrefix("/opt/homebrew/")
+            || lowerProg.contains("/library/application support/")
+            || lowerProg.contains("/library/printers/")
+        if !trustedPrefix {
+            let teamNote = team.isEmpty ? "Signed" : "Team \(team)"
+            return (.review, "\(teamNote) outside standard /Applications or /Library", team.isEmpty ? nil : team)
+        }
+
+        if let auth = sig.authority, auth.contains("Apple") && team.isEmpty {
+            return (.verified, "Apple-signed binary", "Apple")
+        }
+        return (.verified, team.isEmpty ? "Valid signature" : "Signed Vendor (\(team))", team.isEmpty ? nil : team)
+    }
+
     func loadLaunchAgents() {
         guard !isLoadingAgents else { return }
         isLoadingAgents = true
@@ -4150,6 +4630,7 @@ final class UpdaterViewModel: ObservableObject {
             let disabledGuiOut = self.runShell("/bin/launchctl print-disabled gui/\(getuid()) 2>/dev/null || true").stdout
             let disabledSysOut = self.runShell("/bin/launchctl print-disabled system 2>/dev/null || true").stdout
 
+            var sigCache: [String: (signed: Bool, valid: Bool, teamId: String?, authority: String?)] = [:]
             var entries: [LaunchAgentEntry] = []
             for dir in dirs {
                 guard fm.fileExists(atPath: dir.path),
@@ -4160,8 +4641,9 @@ final class UpdaterViewModel: ObservableObject {
                     let label = (dict["Label"] as? String) ?? String(f.dropLast(6))
                     if label.hasPrefix("com.apple.") { continue }
 
+                    let progArgs = (dict["ProgramArguments"] as? [String]) ?? []
                     var progPath = dict["Program"] as? String
-                    if (progPath == nil || progPath!.isEmpty), let args = dict["ProgramArguments"] as? [String], let first = args.first {
+                    if (progPath == nil || progPath!.isEmpty), let first = progArgs.first {
                         progPath = first
                     }
                     let runAtLoad = (dict["RunAtLoad"] as? Bool) ?? false
@@ -4182,6 +4664,16 @@ final class UpdaterViewModel: ObservableObject {
                         }
                     }
 
+                    let isSelf = (label == "com.sequoia.depguard")
+                    let risk = self.assessLaunchAgentRisk(
+                        label: label,
+                        programPath: progPath,
+                        programArgs: progArgs,
+                        isOrphaned: orphaned,
+                        isSelfXguard: isSelf,
+                        sigCache: &sigCache
+                    )
+
                     entries.append(LaunchAgentEntry(
                         id: fullPath,
                         label: label,
@@ -4190,25 +4682,47 @@ final class UpdaterViewModel: ObservableObject {
                         programPath: progPath,
                         runAtLoad: runAtLoad,
                         isEnabled: isEnabled,
-                        isOrphaned: orphaned,
-                        isSelfXguard: label == "com.sequoia.depguard",
-                        requiresAdmin: dir.needsAdmin
+                        isOrphaned: orphaned || risk.level == .orphaned,
+                        isSelfXguard: isSelf,
+                        requiresAdmin: dir.needsAdmin,
+                        riskLevel: risk.level,
+                        riskReason: risk.reason,
+                        teamIdentifier: risk.teamId
                     ))
                 }
             }
 
+            func riskRank(_ r: AgentRiskLevel) -> Int {
+                switch r {
+                case .suspicious: return 0
+                case .review: return 1
+                case .orphaned: return 2
+                case .xguard: return 3
+                case .verified: return 4
+                }
+            }
+
             entries.sort { a, b in
-                if a.isOrphaned != b.isOrphaned { return a.isOrphaned && !b.isOrphaned }
-                if a.isSelfXguard != b.isSelfXguard { return a.isSelfXguard && !b.isSelfXguard }
+                let ra = riskRank(a.riskLevel)
+                let rb = riskRank(b.riskLevel)
+                if ra != rb { return ra < rb }
                 return a.label.lowercased() < b.label.lowercased()
             }
+            let suspectCount = entries.filter { $0.riskLevel == .suspicious }.count
+            let reviewCount = entries.filter { $0.riskLevel == .review }.count
             let orphanCount = entries.filter { $0.isOrphaned }.count
             DispatchQueue.main.async {
                 self.launchAgents = entries
                 self.isLoadingAgents = false
-                self.agentsStatusNote = entries.isEmpty
-                    ? "No third-party LaunchAgents or LaunchDaemons found."
-                    : "\(entries.count) third-party background item(s)\(orphanCount > 0 ? " · \(orphanCount) orphaned" : " · 0 orphaned")."
+                if entries.isEmpty {
+                    self.agentsStatusNote = "No third-party LaunchAgents or LaunchDaemons found."
+                } else {
+                    var parts = ["\(entries.count) third-party item(s)"]
+                    if suspectCount > 0 { parts.append("\(suspectCount) suspect") }
+                    if reviewCount > 0 { parts.append("\(reviewCount) to review") }
+                    parts.append("\(orphanCount) orphaned")
+                    self.agentsStatusNote = parts.joined(separator: " · ") + "."
+                }
             }
         }
     }
@@ -4385,7 +4899,7 @@ final class UpdaterViewModel: ObservableObject {
             rows.append(["Posture", "Time Machine", timeMachineEnabled == true ? "ON" : "OFF", timeMachineDetail, ""].map(csvEscape).joined(separator: ","))
             let activeAgents = launchAgents.filter { $0.isEnabled }
             for ag in activeAgents {
-                let statusStr = ag.isOrphaned ? "ORPHANED" : "ACTIVE"
+                let statusStr = "\(ag.riskLevel.rawValue): \(ag.riskReason)"
                 rows.append(["Agent", ag.label, statusStr, ag.scope, ag.programPath ?? ag.plistPath].map(csvEscape).joined(separator: ","))
             }
             for row in selfUpdateRows {
@@ -4428,6 +4942,9 @@ final class UpdaterViewModel: ObservableObject {
                 "activeAgents": activeAgents.map { [
                     "label": $0.label,
                     "scope": $0.scope,
+                    "riskLevel": $0.riskLevel.rawValue,
+                    "riskReason": $0.riskReason,
+                    "teamIdentifier": $0.teamIdentifier ?? "",
                     "isOrphaned": $0.isOrphaned,
                     "programPath": $0.programPath ?? ""
                 ] },
@@ -4499,7 +5016,7 @@ final class UpdaterViewModel: ObservableObject {
         rows.append(["Posture", "Time Machine", timeMachineEnabled == true ? "ON" : "OFF", timeMachineDetail, ""].map(csvEscape).joined(separator: ","))
         let activeAgents = launchAgents.filter { $0.isEnabled }
         for ag in activeAgents {
-            let statusStr = ag.isOrphaned ? "ORPHANED" : "ACTIVE"
+            let statusStr = "\(ag.riskLevel.rawValue): \(ag.riskReason)"
             rows.append(["Agent", ag.label, statusStr, ag.scope, ag.programPath ?? ag.plistPath].map(csvEscape).joined(separator: ","))
         }
         for row in selfUpdateRows {
@@ -4532,6 +5049,9 @@ final class UpdaterViewModel: ObservableObject {
             "activeAgents": activeAgents.map { [
                 "label": $0.label,
                 "scope": $0.scope,
+                "riskLevel": $0.riskLevel.rawValue,
+                "riskReason": $0.riskReason,
+                "teamIdentifier": $0.teamIdentifier ?? "",
                 "isOrphaned": $0.isOrphaned,
                 "programPath": $0.programPath ?? ""
             ] },
@@ -5143,7 +5663,8 @@ final class UpdaterViewModel: ObservableObject {
             "settings": [
                 "nightMode": isNightMode,
                 "compactHeader": isCompactHeader,
-                "sortOutdatedFirst": sortOutdatedFirst,
+                "appSortMode": appSortMode.rawValue,
+                "sortOutdatedFirst": appSortMode == .outdatedFirst,
                 "autoPruneBackups": autoPruneBackups,
                 "pauseOnBatteryOrHotspot": pauseOnBatteryOrHotspot,
                 "quietHoursEnabled": quietHoursEnabled,
@@ -5215,8 +5736,10 @@ final class UpdaterViewModel: ObservableObject {
         if let compact = settings["compactHeader"] as? Bool, compact != isCompactHeader {
             toggleCompactHeader()
         }
-        if let outdatedFirst = settings["sortOutdatedFirst"] as? Bool, outdatedFirst != sortOutdatedFirst {
-            toggleSortOutdatedFirst()
+        if let modeRaw = settings["appSortMode"] as? String, let mode = AppSortMode(rawValue: modeRaw) {
+            setAppSortMode(mode)
+        } else if let outdatedFirst = settings["sortOutdatedFirst"] as? Bool {
+            setAppSortMode(outdatedFirst ? .outdatedFirst : .alphabetical)
         }
         if let prune = settings["autoPruneBackups"] as? Bool {
             autoPruneBackups = prune
@@ -6356,18 +6879,34 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var sortModeButton: some View {
-        Button {
-            vm.toggleSortOutdatedFirst()
+        let isDefaultSort = (vm.appSortMode == .alphabetical)
+        Menu {
+            ForEach(AppSortMode.allCases) { mode in
+                Button {
+                    vm.setAppSortMode(mode)
+                } label: {
+                    if vm.appSortMode == mode {
+                        Label(mode.rawValue, systemImage: "checkmark")
+                    } else {
+                        Text(mode.rawValue)
+                    }
+                }
+            }
         } label: {
-            Label(vm.sortOutdatedFirst ? "Outdated First" : "Sort A–Z", systemImage: "arrow.up.arrow.down")
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .foregroundStyle(vm.sortOutdatedFirst ? (vm.isNightMode ? Color(red: 0.56, green: 0.82, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78)) : Color.secondary)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(vm.isNightMode ? Color.white.opacity(0.07) : Color.black.opacity(0.05)))
+            HStack(spacing: 4) {
+                Label(vm.appSortMode.rawValue, systemImage: "arrow.up.arrow.down")
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .foregroundStyle(!isDefaultSort ? (vm.isNightMode ? Color(red: 0.56, green: 0.82, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78)) : Color.secondary)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(vm.isNightMode ? Color.white.opacity(0.07) : Color.black.opacity(0.05)))
         }
-        .buttonStyle(.plain)
-        .help("Toggle between Outdated/Security-First order and alphabetical A–Z sort")
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Sort apps: Outdated First, Xguard Updatable, In-App/Website (orange), or Alphabetical A–Z")
     }
 
     @ViewBuilder
@@ -6654,6 +7193,32 @@ struct DashboardView: View {
             VStack(spacing: 0) {
                 appsSearchFilterBar(isCompact: isCompactSearch)
                 Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+
+                if !vm.appManagementConfirmed || vm.appManagementWarningNote != nil {
+                    HStack(spacing: 10) {
+                        Image(systemName: vm.appManagementWarningNote != nil ? "exclamationmark.shield.fill" : "hand.raised.fill")
+                            .foregroundStyle(.orange)
+                        Text(vm.appManagementWarningNote ?? "Enable Xguard in Privacy & Security → App Management for 0-prompt updates & rollback.")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(vm.isNightMode ? Color.white.opacity(0.9) : Color.primary)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Enable…") {
+                            vm.showAppManagementPrompt = true
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                        if vm.appManagementWarningNote == nil {
+                            Button("Done") {
+                                vm.dismissAppManagementPrompt(markDone: true)
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.orange.opacity(vm.isNightMode ? 0.14 : 0.10))
+                    Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+                }
 
                 if visibleItems.isEmpty {
                     VStack(spacing: 10) {
@@ -6987,6 +7552,8 @@ struct DashboardView: View {
             return "Select a Format"
         }()
         let activeAgents = vm.launchAgents.filter { $0.isEnabled }
+        let suspectAgents = vm.launchAgents.filter { $0.riskLevel == .suspicious }
+        let reviewAgents = vm.launchAgents.filter { $0.riskLevel == .review }
         let orphanedAgents = vm.launchAgents.filter { $0.isOrphaned }
         let enabledStartup = vm.startupApps.filter { $0.isEnabled }
         let passedCount = [
@@ -7122,6 +7689,16 @@ struct DashboardView: View {
                         Text("\(activeAgents.count) active agent(s)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
+                        if !suspectAgents.isEmpty {
+                            Text("\(suspectAgents.count) suspect")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                        }
+                        if !reviewAgents.isEmpty {
+                            Text("\(reviewAgents.count) to review")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.orange)
+                        }
                         if !orphanedAgents.isEmpty {
                             Text("\(orphanedAgents.count) orphaned")
                                 .font(.caption.weight(.semibold))
@@ -7158,18 +7735,28 @@ struct DashboardView: View {
                     } else {
                         VStack(alignment: .leading, spacing: 5) {
                             ForEach(activeAgents.prefix(8)) { agent in
+                                let dotColor: Color = {
+                                    switch agent.riskLevel {
+                                    case .suspicious: return .red
+                                    case .review, .orphaned: return .orange
+                                    case .xguard: return Color.accentColor
+                                    case .verified: return .green
+                                    }
+                                }()
                                 HStack(spacing: 8) {
                                     Circle()
-                                        .fill(agent.isOrphaned ? Color.orange : Color.green)
+                                        .fill(dotColor)
                                         .frame(width: 7, height: 7)
                                     Text(agent.label)
                                         .font(.system(.caption, design: .monospaced).weight(.semibold))
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                     Spacer()
-                                    Text(agent.isOrphaned ? "Orphaned · \(agent.scope)" : agent.scope)
+                                    Text("\(agent.riskLevel.rawValue) · \(agent.riskReason)")
                                         .font(.caption2)
-                                        .foregroundStyle(agent.isOrphaned ? .orange : .secondary)
+                                        .foregroundStyle(agent.riskLevel == .suspicious ? .red : ((agent.riskLevel == .review || agent.riskLevel == .orphaned) ? .orange : .secondary))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                 }
                             }
                             if activeAgents.count > 8 {
@@ -8128,7 +8715,7 @@ struct DashboardView: View {
         let confirm = NSAlert()
         confirm.alertStyle = .warning
         confirm.messageText = "Remove Background Plist?"
-        confirm.informativeText = "Boot out and remove \(agent.plistPath)?\(agent.isOrphaned ? " Its target executable is missing on disk (orphaned helper)." : "")"
+        confirm.informativeText = "Boot out and remove \(agent.plistPath)?\n\nClassification: \(agent.riskLevel.rawValue) — \(agent.riskReason)"
         confirm.addButton(withTitle: "Remove Plist")
         confirm.addButton(withTitle: "Cancel")
         if confirm.runModal() == .alertFirstButtonReturn {
@@ -8149,7 +8736,7 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Login Items & LaunchAgents")
                     .font(.headline)
-                Text(vm.agentsStatusNote ?? "Audit third-party LaunchAgents & LaunchDaemons and clean orphaned helpers.")
+                Text(vm.agentsStatusNote ?? "KnockKnock-style check: non-Apple LaunchAgents & LaunchDaemons scored by signature and path.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -8165,26 +8752,61 @@ struct DashboardView: View {
         }
     }
 
+    private func countForAgentFilter(_ mode: AgentFilterMode) -> Int {
+        switch mode {
+        case .all: return vm.launchAgents.count
+        case .attention: return vm.launchAgents.filter { $0.riskLevel == .suspicious || $0.riskLevel == .review }.count
+        case .orphaned: return vm.launchAgents.filter { $0.isOrphaned }.count
+        case .active: return vm.launchAgents.filter { $0.isEnabled }.count
+        }
+    }
+
+    private var filteredLaunchAgents: [LaunchAgentEntry] {
+        switch vm.agentFilterMode {
+        case .all: return vm.launchAgents
+        case .attention: return vm.launchAgents.filter { $0.riskLevel == .suspicious || $0.riskLevel == .review }
+        case .orphaned: return vm.launchAgents.filter { $0.isOrphaned }
+        case .active: return vm.launchAgents.filter { $0.isEnabled }
+        }
+    }
+
     @ViewBuilder
     private func agentRowView(_ agent: LaunchAgentEntry) -> some View {
+        let riskColor: Color = {
+            switch agent.riskLevel {
+            case .suspicious: return .red
+            case .review: return .orange
+            case .orphaned: return .orange
+            case .xguard: return Color.accentColor
+            case .verified: return agent.isEnabled ? .green : .secondary
+            }
+        }()
+
         HStack(spacing: 12) {
             Circle()
-                .fill(agent.isOrphaned ? Color.orange : (agent.isEnabled ? Color.green : Color.secondary.opacity(0.45)))
+                .fill(riskColor)
                 .frame(width: 9, height: 9)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(agent.label)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    if agent.isOrphaned {
-                        Text("ORPHANED")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.orange)
-                    } else if agent.isSelfXguard {
-                        Text("XGUARD")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color.accentColor)
+
+                    Text(agent.riskLevel.rawValue)
+                        .font(.system(size: 10, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .foregroundStyle(riskColor)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(riskColor.opacity(vm.isNightMode ? 0.18 : 0.12))
+                        )
+
+                    if !agent.isEnabled {
+                        Text("PAUSED")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
                     if agent.runAtLoad {
                         Text("RunAtLoad")
@@ -8192,8 +8814,13 @@ struct DashboardView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Text("\(agent.scope) · \(agent.programPath ?? agent.plistPath)")
-                    .font(.caption)
+                Text("\(agent.riskReason) · \(agent.scope)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(agent.riskLevel == .suspicious ? .red : ((agent.riskLevel == .review || agent.riskLevel == .orphaned) ? .orange : .secondary))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(agent.programPath ?? agent.plistPath)
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -8213,7 +8840,7 @@ struct DashboardView: View {
                 .buttonStyle(SoftActionButtonStyle(tone: agent.isEnabled ? .neutralGrey : .lightGreen, isNightMode: vm.isNightMode))
                 .disabled(vm.activeAgentId != nil)
 
-                if agent.isOrphaned || !agent.isEnabled {
+                if agent.isOrphaned || !agent.isEnabled || agent.riskLevel == .suspicious || agent.riskLevel == .review {
                     Button("Delete") {
                         confirmDeleteLaunchAgent(agent)
                     }
@@ -8227,9 +8854,38 @@ struct DashboardView: View {
     }
 
     private var agentsCubeFace: some View {
-        ScrollView {
+        let displayed = filteredLaunchAgents
+        return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 agentsHeaderBar
+
+                if !vm.launchAgents.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(AgentFilterMode.allCases) { mode in
+                                let selected = (vm.agentFilterMode == mode)
+                                Button {
+                                    vm.agentFilterMode = mode
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Text(mode.rawValue)
+                                        Text("(\(countForAgentFilter(mode)))")
+                                            .foregroundStyle(selected ? Color.primary : Color.secondary)
+                                    }
+                                    .font(.caption.weight(selected ? .bold : .medium))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .foregroundStyle(selected ? (vm.isNightMode ? Color.white : Color.accentColor) : Color.secondary)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(selected ? Color.accentColor.opacity(vm.isNightMode ? 0.25 : 0.14) : (vm.isNightMode ? Color.white.opacity(0.06) : Color.black.opacity(0.05)))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
 
                 if vm.isLoadingAgents && vm.launchAgents.isEmpty {
                     HStack(spacing: 10) {
@@ -8256,11 +8912,25 @@ struct DashboardView: View {
                     .padding(28)
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                } else if displayed.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("No items match the '\(vm.agentFilterMode.rawValue)' filter.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Button("Show All Agents") {
+                            vm.agentFilterMode = .all
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
                 } else {
                     VStack(spacing: 0) {
-                        ForEach(vm.launchAgents) { agent in
+                        ForEach(displayed) { agent in
                             agentRowView(agent)
-                            if agent.id != vm.launchAgents.last?.id {
+                            if agent.id != displayed.last?.id {
                                 Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
                             }
                         }
@@ -10131,6 +10801,7 @@ if ! sudo -u "$CONSOLE_USER" defaults read com.apple.dock persistent-apps 2>/dev
   sudo -u "$CONSOLE_USER" defaults write com.apple.dock persistent-apps -array-add '<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>/Applications/Xguard.app</string><key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>' >/dev/null 2>&1 || true
   sudo -u "$CONSOLE_USER" killall Dock >/dev/null 2>&1 || true
 fi
+echo "Xguard installed. On launch, grant Privacy & Security -> App Management for 0-prompt updates & rollback."
 exit 0
 EOF_POST
 chmod +x "$PKG_SCRIPTS/postinstall"
