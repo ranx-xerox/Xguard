@@ -479,7 +479,56 @@ enum CubeFace: Int, Equatable {
     case updates = 3
     case audit = 4
     case myMac = 5
-    case about = 6
+    case power = 6
+    case about = 7
+}
+
+struct PmsetProfileSettings: Equatable {
+    var supportsLowPowerMode: Bool = false
+    var supportsPowerMode: Bool = false
+    var supportsPowerNap: Bool = false
+    var supportsLessBright: Bool = false
+    var supportsGpuSwitch: Bool = false
+
+    var powerModeValue: Int = 0
+    var lowPowerMode: Bool = false
+    var displaySleep: Int = 10
+    var systemSleep: Int = 10
+    var diskSleep: Int = 10
+    var wakeForNetwork: Bool = false
+    var powerNap: Bool = false
+    var dimDisplayOnBattery: Bool = true
+    var gpuSwitch: Int = 2
+}
+
+struct BatteryLogPoint: Identifiable {
+    let id = UUID()
+    let timestamp: TimeInterval
+    let timestampLabel: String
+    let percent: Double
+    let isOnAC: Bool
+    let note: String
+}
+
+struct MacPowerStatusReport {
+    let hasBattery: Bool
+    let batteryPercent: Int?
+    let isCharging: Bool
+    let isFullyCharged: Bool
+    let externalConnected: Bool
+    let condition: String
+    let maxCapacityPercent: Int?
+    let cycleCount: Int?
+    let fullChargeMah: Int?
+    let designCapacityMah: Int?
+    let temperatureC: Double?
+    let adapterWatts: Int?
+    let adapterName: String
+    let timeRemainingLabel: String
+    let batteryProfile: PmsetProfileSettings
+    let acProfile: PmsetProfileSettings
+    let historyPoints: [BatteryLogPoint]
+    let collectedAt: String
 }
 
 struct MacSpecRow: Identifiable {
@@ -735,7 +784,14 @@ final class UpdaterViewModel: ObservableObject {
     @Published var quietStartHour: Int = (UserDefaults.standard.object(forKey: "XguardQuietStartHour") as? Int) ?? 22
     @Published var quietEndHour: Int = (UserDefaults.standard.object(forKey: "XguardQuietEndHour") as? Int) ?? 7
     @Published var isOnBatteryPower: Bool = false
+    @Published var liveBatteryPercent: Int? = nil
     @Published var isHotspotOrConstrained: Bool = false
+    @Published var powerReport: MacPowerStatusReport? = nil
+    @Published var draftBatteryProfile: PmsetProfileSettings = PmsetProfileSettings()
+    @Published var draftAcProfile: PmsetProfileSettings = PmsetProfileSettings()
+    @Published var isLoadingPower: Bool = false
+    @Published var isApplyingPower: Bool = false
+    @Published var powerStatusNote: String? = nil
     @Published var launchAgents: [LaunchAgentEntry] = []
     @Published var isLoadingAgents: Bool = false
     @Published var activeAgentId: String? = nil
@@ -1030,6 +1086,8 @@ final class UpdaterViewModel: ObservableObject {
                 } else if face == .myMac {
                     if self.macSpecs == nil && !self.isLoadingMacSpecs { self.loadMacSpecs() }
                     if !self.isLoadingStartupApps { self.loadStartupApps() }
+                } else if face == .power {
+                    if !self.isLoadingPower { self.loadPowerStatus() }
                 } else if face == .audit {
                     self.refreshSystemIndicators()
                     if !self.isLoadingAgents { self.loadLaunchAgents() }
@@ -3856,6 +3914,10 @@ final class UpdaterViewModel: ObservableObject {
 
             let battOut = self.runShell("/usr/bin/pmset -g batt 2>/dev/null || true").stdout
             let onBatt = battOut.contains("Battery Power")
+            var livePct: Int? = nil
+            if let pctRange = battOut.range(of: "\d+%", options: .regularExpression) {
+                livePct = Int(String(battOut[pctRange]).replacingOccurrences(of: "%", with: ""))
+            }
 
             DispatchQueue.main.async {
                 self.firewallEnabled = fwOn
@@ -3876,6 +3938,9 @@ final class UpdaterViewModel: ObservableObject {
                     self.diskSpaceInfo = diskInfo
                 }
                 self.isOnBatteryPower = onBatt
+                if let p = livePct {
+                    self.liveBatteryPercent = p
+                }
                 if !self.isTogglingHiddenFiles {
                     self.showHiddenFinderFiles = hiddenOn
                 }
@@ -5247,6 +5312,463 @@ final class UpdaterViewModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
         statusMessage = "Copied Mac hardware & software specs to clipboard."
+    }
+
+    // MARK: - MacBook Power & Battery Control (pmset, SPPowerDataType, ioreg)
+    var hasPendingPowerChanges: Bool {
+        guard let r = powerReport else { return false }
+        if r.hasBattery && draftBatteryProfile != r.batteryProfile { return true }
+        return draftAcProfile != r.acProfile
+    }
+
+    var currentLowPowerRuleIndex: Int {
+        // 0 = Never, 1 = Only on Battery, 2 = Only on Adapter, 3 = Always
+        let battOn = draftBatteryProfile.supportsPowerMode
+            ? (draftBatteryProfile.powerModeValue == 1)
+            : draftBatteryProfile.lowPowerMode
+        let acOn = draftAcProfile.supportsPowerMode
+            ? (draftAcProfile.powerModeValue == 1)
+            : draftAcProfile.lowPowerMode
+        if battOn && acOn { return 3 }
+        if battOn && !acOn { return 1 }
+        if !battOn && acOn { return 2 }
+        return 0
+    }
+
+    func applyLowPowerRulePreset(_ ruleIndex: Int) {
+        let wantBatt = (ruleIndex == 1 || ruleIndex == 3)
+        let wantAc = (ruleIndex == 2 || ruleIndex == 3)
+        if draftBatteryProfile.supportsPowerMode {
+            draftBatteryProfile.powerModeValue = wantBatt ? 1 : (draftBatteryProfile.powerModeValue == 1 ? 0 : draftBatteryProfile.powerModeValue)
+        }
+        if draftBatteryProfile.supportsLowPowerMode {
+            draftBatteryProfile.lowPowerMode = wantBatt
+        }
+        if draftAcProfile.supportsPowerMode {
+            draftAcProfile.powerModeValue = wantAc ? 1 : (draftAcProfile.powerModeValue == 1 ? 0 : draftAcProfile.powerModeValue)
+        }
+        if draftAcProfile.supportsLowPowerMode {
+            draftAcProfile.lowPowerMode = wantAc
+        }
+    }
+
+    func discardPowerChanges() {
+        guard let r = powerReport else { return }
+        draftBatteryProfile = r.batteryProfile
+        draftAcProfile = r.acProfile
+        powerStatusNote = nil
+    }
+
+    private func parsePmsetProfileLines(_ lines: [String]) -> PmsetProfileSettings {
+        var prof = PmsetProfileSettings()
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count >= 2 else { continue }
+            let key = String(parts[0]).lowercased()
+            let valStr = String(parts[1])
+            let intVal = Int(valStr) ?? 0
+            switch key {
+            case "powermode":
+                prof.supportsPowerMode = true
+                prof.powerModeValue = intVal
+                prof.lowPowerMode = (intVal == 1)
+            case "lowpowermode":
+                prof.supportsLowPowerMode = true
+                prof.lowPowerMode = (intVal != 0)
+            case "displaysleep":
+                prof.displaySleep = intVal
+            case "sleep":
+                prof.systemSleep = intVal
+            case "disksleep":
+                prof.diskSleep = intVal
+            case "womp":
+                prof.wakeForNetwork = (intVal != 0)
+            case "powernap":
+                prof.supportsPowerNap = true
+                prof.powerNap = (intVal != 0)
+            case "lessbright":
+                prof.supportsLessBright = true
+                prof.dimDisplayOnBattery = (intVal != 0)
+            case "gpuswitch":
+                prof.supportsGpuSwitch = true
+                prof.gpuSwitch = intVal
+            default:
+                break
+            }
+        }
+        return prof
+    }
+
+    private func recordAndLoadBatteryHistory(currentPercent: Int?, isOnAC: Bool, pmsetLogOut: String) -> [BatteryLogPoint] {
+        let dir = homePath(".config/sequoiaguard")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let historyPath = dir + "/battery-history.json"
+
+        let now = Date().timeIntervalSince1970
+        let cutoff = now - (24.0 * 3600.0)
+        var storedEntries: [[String: Any]] = []
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: historyPath)),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            storedEntries = arr.filter { ($0["ts"] as? TimeInterval ?? 0) >= cutoff }
+        }
+
+        // Extract historical transitions over last 24h from native pmset -g log
+        let logDf = DateFormatter()
+        logDf.locale = Locale(identifier: "en_US_POSIX")
+        logDf.dateFormat = "yyyy-MM-dd HH:mm:ss Z"
+        let shortDf = DateFormatter()
+        shortDf.dateFormat = "HH:mm"
+
+        var mergedPoints: [BatteryLogPoint] = []
+        for rawLine in pmsetLogOut.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.count >= 25 else { continue }
+            let prefix = String(line.prefix(25))
+            guard let date = logDf.date(from: prefix) else { continue }
+            let ts = date.timeIntervalSince1970
+            guard ts >= cutoff && ts <= now + 60 else { continue }
+            guard let pctRange = line.range(of: "\d+%", options: .regularExpression) else { continue }
+            let numStr = String(line[pctRange]).replacingOccurrences(of: "%", with: "")
+            guard let pct = Double(numStr), pct >= 0 && pct <= 100 else { continue }
+            let onAc = line.contains("Using AC")
+            let note = onAc ? "AC Power" : (line.contains("Wake") ? "Wake" : (line.contains("Sleep") ? "Sleep" : "Battery"))
+            mergedPoints.append(BatteryLogPoint(
+                timestamp: ts,
+                timestampLabel: shortDf.string(from: date),
+                percent: pct,
+                isOnAC: onAc,
+                note: note
+            ))
+        }
+
+        for entry in storedEntries {
+            if let ts = entry["ts"] as? TimeInterval,
+               let pct = entry["pct"] as? Double {
+                let onAc = (entry["ac"] as? Bool) ?? false
+                let dt = Date(timeIntervalSince1970: ts)
+                mergedPoints.append(BatteryLogPoint(
+                    timestamp: ts,
+                    timestampLabel: shortDf.string(from: dt),
+                    percent: pct,
+                    isOnAC: onAc,
+                    note: onAc ? "AC Power" : "Battery"
+                ))
+            }
+        }
+
+        if let cur = currentPercent {
+            let lastStoredTs = storedEntries.last?["ts"] as? TimeInterval ?? 0
+            let lastStoredPct = storedEntries.last?["pct"] as? Double ?? -1
+            if now - lastStoredTs >= 180 || abs(Double(cur) - lastStoredPct) >= 1.0 {
+                storedEntries.append(["ts": now, "pct": Double(cur), "ac": isOnAC])
+                if storedEntries.count > 240 {
+                    storedEntries = Array(storedEntries.suffix(240))
+                }
+                if let outData = try? JSONSerialization.data(withJSONObject: storedEntries) {
+                    try? outData.write(to: URL(fileURLWithPath: historyPath))
+                }
+            }
+            mergedPoints.append(BatteryLogPoint(
+                timestamp: now,
+                timestampLabel: shortDf.string(from: Date(timeIntervalSince1970: now)),
+                percent: Double(cur),
+                isOnAC: isOnAC,
+                note: isOnAC ? "AC Now" : "Battery Now"
+            ))
+        }
+
+        mergedPoints.sort { $0.timestamp < $1.timestamp }
+        // Downsample chronologically so chart stays crisp (bucket ~45 min or keep up to 28 key points)
+        var compact: [BatteryLogPoint] = []
+        for pt in mergedPoints {
+            if let prev = compact.last, abs(pt.timestamp - prev.timestamp) < 1200 && abs(pt.percent - prev.percent) < 1.0 && pt.isOnAC == prev.isOnAC {
+                compact[compact.count - 1] = pt
+            } else {
+                compact.append(pt)
+            }
+        }
+        if compact.count > 28 {
+            compact = Array(compact.suffix(28))
+        }
+        return compact
+    }
+
+    func loadPowerStatus() {
+        guard !isLoadingPower else { return }
+        isLoadingPower = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let customOut = self.runShell("/usr/bin/pmset -g custom 2>/dev/null || true").stdout
+            var batteryLines: [String] = []
+            var acLines: [String] = []
+            var section = ""
+            for rawLine in customOut.components(separatedBy: .newlines) {
+                let t = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.hasPrefix("Battery Power:") {
+                    section = "batt"
+                    continue
+                } else if t.hasPrefix("AC Power:") {
+                    section = "ac"
+                    continue
+                } else if t.hasSuffix(":") && !t.contains(" ") {
+                    section = ""
+                    continue
+                }
+                if section == "batt" { batteryLines.append(rawLine) }
+                else if section == "ac" { acLines.append(rawLine) }
+            }
+            let battProfile = self.parsePmsetProfileLines(batteryLines)
+            let acProfile = self.parsePmsetProfileLines(acLines)
+
+            let battOut = self.runShell("/usr/bin/pmset -g batt 2>/dev/null || true").stdout
+            let onBatteryNow = battOut.contains("Battery Power")
+            var hasBattery = battOut.contains("InternalBattery")
+            var livePercent: Int? = nil
+            var isCharging = false
+            var isFullyCharged = false
+            var timeRemaining = "Calculating..."
+
+            if let pctRange = battOut.range(of: "\d+%", options: .regularExpression) {
+                livePercent = Int(String(battOut[pctRange]).replacingOccurrences(of: "%", with: ""))
+            }
+            let lowerBatt = battOut.lowercased()
+            if lowerBatt.contains("; charging;") || lowerBatt.contains("charging;") {
+                isCharging = true
+            }
+            if lowerBatt.contains("charged;") || lowerBatt.contains("finishing charge") {
+                isFullyCharged = lowerBatt.contains("charged;")
+            }
+            if let remRange = battOut.range(of: "\d+:\d+\s+remaining", options: .regularExpression) {
+                timeRemaining = String(battOut[remRange])
+            } else if isFullyCharged {
+                timeRemaining = "Fully Charged"
+            } else if !onBatteryNow && hasBattery {
+                timeRemaining = isCharging ? "Charging" : "On AC Power"
+            } else if !hasBattery {
+                timeRemaining = "AC Power"
+            }
+
+            var condition = "N/A"
+            var maxCapPct: Int? = nil
+            var cycleCount: Int? = nil
+            var fullMah: Int? = nil
+            var designMah: Int? = nil
+            var tempC: Double? = nil
+            var adapterWatts: Int? = nil
+            var adapterName = onBatteryNow ? "On Battery" : "Power Adapter"
+
+            let spJson = self.runShell("/usr/sbin/system_profiler SPPowerDataType -json 2>/dev/null || true").stdout
+            if let jsonData = spJson.data(using: .utf8),
+               let root = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+               let itemsArr = root["SPPowerDataType"] as? [[String: Any]] {
+                for block in itemsArr {
+                    if let health = block["sppower_battery_health_info"] as? [String: Any] {
+                        hasBattery = true
+                        if let h = health["sppower_battery_health"] as? String {
+                            condition = h
+                        }
+                        if let maxStr = health["sppower_battery_health_maximum_capacity"] as? String {
+                            let digits = maxStr.filter { $0.isNumber }
+                            if let v = Int(digits) { maxCapPct = v }
+                        }
+                        if let cyc = health["sppower_battery_cycle_count"] as? Int {
+                            cycleCount = cyc
+                        }
+                    }
+                    if let charge = block["sppower_battery_charge_info"] as? [String: Any] {
+                        hasBattery = true
+                        if livePercent == nil, let soc = charge["sppower_battery_state_of_charge"] as? Int {
+                            livePercent = soc
+                        }
+                        if let ch = charge["sppower_battery_is_charging"] as? String {
+                            isCharging = (ch.uppercased() == "TRUE")
+                        }
+                        if let fc = charge["sppower_battery_fully_charged"] as? String {
+                            isFullyCharged = (fc.uppercased() == "TRUE")
+                        }
+                    }
+                    if let acInfo = block["sppower_ac_charger_information"] as? [String: Any] {
+                        if let wStr = acInfo["sppower_ac_charger_watts"] as? String,
+                           let wInt = Int(wStr.filter { $0.isNumber }) {
+                            adapterWatts = wInt
+                        } else if let wInt = acInfo["sppower_ac_charger_watts"] as? Int {
+                            adapterWatts = wInt
+                        }
+                        if let nm = acInfo["sppower_ac_charger_name"] as? String, !nm.isEmpty {
+                            adapterName = nm
+                        }
+                    }
+                }
+            }
+
+            if hasBattery {
+                let ioregOut = self.runShell("/usr/sbin/ioreg -rw0 -c AppleSmartBattery 2>/dev/null | grep -E '"CycleCount"|"DesignCapacity"|"AppleRawMaxCapacity"|"NominalChargeCapacity"|"Temperature"|"Watts"' || true").stdout
+                for rawLine in ioregOut.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespaces)
+                    if line.contains(""CycleCount"") && cycleCount == nil,
+                       let eq = line.split(separator: "=").last,
+                       let val = Int(eq.trimmingCharacters(in: .whitespaces)) {
+                        cycleCount = val
+                    } else if line.contains(""DesignCapacity"") && designMah == nil,
+                              let eq = line.split(separator: "=").last,
+                              let val = Int(eq.trimmingCharacters(in: .whitespaces)), val > 500 {
+                        designMah = val
+                    } else if (line.contains(""AppleRawMaxCapacity"") || line.contains(""NominalChargeCapacity"")) && fullMah == nil,
+                              let eq = line.split(separator: "=").last,
+                              let val = Int(eq.trimmingCharacters(in: .whitespaces)), val > 500 {
+                        fullMah = val
+                    } else if line.contains(""Temperature"") && tempC == nil,
+                              let eq = line.split(separator: "=").last,
+                              let rawTemp = Double(eq.trimmingCharacters(in: .whitespaces)) {
+                        let cand1 = (rawTemp / 100.0) - 273.15
+                        let cand2 = (rawTemp / 10.0) - 273.15
+                        if cand1 >= 5.0 && cand1 <= 85.0 { tempC = cand1 }
+                        else if cand2 >= 5.0 && cand2 <= 85.0 { tempC = cand2 }
+                    }
+                }
+                if maxCapPct == nil, let f = fullMah, let d = designMah, d > 0 {
+                    maxCapPct = min(100, Int(round((Double(f) / Double(d)) * 100.0)))
+                }
+            }
+
+            let pmLogOut = hasBattery
+                ? self.runShell("/usr/bin/pmset -g log 2>/dev/null | grep -E 'Charge:|Using (AC|Batt)|Wake from|Entering Sleep' | tail -n 160 || true").stdout
+                : ""
+            let history = hasBattery
+                ? self.recordAndLoadBatteryHistory(currentPercent: livePercent, isOnAC: !onBatteryNow, pmsetLogOut: pmLogOut)
+                : []
+
+            let df = DateFormatter()
+            df.dateFormat = "HH:mm:ss"
+            let report = MacPowerStatusReport(
+                hasBattery: hasBattery,
+                batteryPercent: livePercent,
+                isCharging: isCharging,
+                isFullyCharged: isFullyCharged,
+                externalConnected: !onBatteryNow,
+                condition: condition,
+                maxCapacityPercent: maxCapPct,
+                cycleCount: cycleCount,
+                fullChargeMah: fullMah,
+                designCapacityMah: designMah,
+                temperatureC: tempC,
+                adapterWatts: adapterWatts,
+                adapterName: adapterName,
+                timeRemainingLabel: timeRemaining,
+                batteryProfile: battProfile,
+                acProfile: acProfile,
+                historyPoints: history,
+                collectedAt: df.string(from: Date())
+            )
+            DispatchQueue.main.async {
+                let keepDraft = self.hasPendingPowerChanges
+                self.powerReport = report
+                if !keepDraft {
+                    self.draftBatteryProfile = battProfile
+                    self.draftAcProfile = acProfile
+                }
+                self.isOnBatteryPower = onBatteryNow
+                self.liveBatteryPercent = livePercent
+                self.isLoadingPower = false
+            }
+        }
+    }
+
+    private func pmsetArgs(from draft: PmsetProfileSettings, original: PmsetProfileSettings, isBattery: Bool) -> [String] {
+        var args: [String] = []
+        if draft.supportsPowerMode && draft.powerModeValue != original.powerModeValue {
+            args.append("powermode \(draft.powerModeValue)")
+        } else if draft.supportsLowPowerMode && draft.lowPowerMode != original.lowPowerMode {
+            args.append("lowpowermode \(draft.lowPowerMode ? 1 : 0)")
+        }
+        if draft.displaySleep != original.displaySleep {
+            args.append("displaysleep \(draft.displaySleep)")
+        }
+        if draft.systemSleep != original.systemSleep {
+            args.append("sleep \(draft.systemSleep)")
+        }
+        if draft.diskSleep != original.diskSleep {
+            args.append("disksleep \(draft.diskSleep)")
+        }
+        if draft.wakeForNetwork != original.wakeForNetwork {
+            args.append("womp \(draft.wakeForNetwork ? 1 : 0)")
+        }
+        if draft.supportsPowerNap && draft.powerNap != original.powerNap {
+            args.append("powernap \(draft.powerNap ? 1 : 0)")
+        }
+        if isBattery && draft.supportsLessBright && draft.dimDisplayOnBattery != original.dimDisplayOnBattery {
+            args.append("lessbright \(draft.dimDisplayOnBattery ? 1 : 0)")
+        }
+        if draft.supportsGpuSwitch && draft.gpuSwitch != original.gpuSwitch {
+            args.append("gpuswitch \(draft.gpuSwitch)")
+        }
+        return args
+    }
+
+    func applyPowerChanges() {
+        guard !isApplyingPower, let report = powerReport else { return }
+        var cmds: [String] = []
+        if report.hasBattery {
+            let bArgs = pmsetArgs(from: draftBatteryProfile, original: report.batteryProfile, isBattery: true)
+            if !bArgs.isEmpty {
+                cmds.append("/usr/bin/pmset -b " + bArgs.joined(separator: " "))
+            }
+        }
+        let cArgs = pmsetArgs(from: draftAcProfile, original: report.acProfile, isBattery: false)
+        if !cArgs.isEmpty {
+            cmds.append("/usr/bin/pmset -c " + cArgs.joined(separator: " "))
+        }
+        guard !cmds.isEmpty else {
+            powerStatusNote = "No pending power setting changes."
+            return
+        }
+
+        isApplyingPower = true
+        powerStatusNote = "Applying macOS power settings..."
+        let combinedCmd = cmds.joined(separator: " && ")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let escaped = combinedCmd
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let res = self.runShell("/usr/bin/osascript -e " + self.shellEscape("do shell script \"\(escaped)\" with administrator privileges"))
+            DispatchQueue.main.async {
+                self.isApplyingPower = false
+                if res.status == 0 {
+                    self.powerStatusNote = "Applied power & sleep settings cleanly."
+                    self.statusMessage = "Updated Mac power & battery configuration."
+                    self.logOutput += "\n$ \(combinedCmd)\nPower settings updated cleanly.\n"
+                    // Sync draft with freshly applied values before reloading
+                    self.powerReport = MacPowerStatusReport(
+                        hasBattery: report.hasBattery,
+                        batteryPercent: report.batteryPercent,
+                        isCharging: report.isCharging,
+                        isFullyCharged: report.isFullyCharged,
+                        externalConnected: report.externalConnected,
+                        condition: report.condition,
+                        maxCapacityPercent: report.maxCapacityPercent,
+                        cycleCount: report.cycleCount,
+                        fullChargeMah: report.fullChargeMah,
+                        designCapacityMah: report.designCapacityMah,
+                        temperatureC: report.temperatureC,
+                        adapterWatts: report.adapterWatts,
+                        adapterName: report.adapterName,
+                        timeRemainingLabel: report.timeRemainingLabel,
+                        batteryProfile: self.draftBatteryProfile,
+                        acProfile: self.draftAcProfile,
+                        historyPoints: report.historyPoints,
+                        collectedAt: report.collectedAt
+                    )
+                    self.loadPowerStatus()
+                } else {
+                    let msg = res.stderr.isEmpty ? "Admin authorization cancelled or pmset rejected change." : res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.powerStatusNote = msg
+                    self.statusMessage = "Power update cancelled or failed."
+                }
+            }
+        }
     }
 
     // MARK: - Startup Apps (Login Items + User RunAtLoad LaunchAgents)
@@ -6775,7 +7297,6 @@ struct CenteredWrapLayout: Layout {
 struct DashboardView: View {
     @ObservedObject var vm: UpdaterViewModel
     @FocusState private var isSearchFocused: Bool
-    @State private var showBatteryPopover: Bool = false
     @State private var showHiddenHover: Bool = false
     @State private var showHalfSnapHover: Bool = false
     @State private var hiddenHoverWork: DispatchWorkItem?
@@ -7996,6 +8517,675 @@ struct DashboardView: View {
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
     }
 
+    private func formatSleepOptionLabel(_ minutes: Int) -> String {
+        if minutes == 0 { return "Never" }
+        if minutes == 1 { return "1 min" }
+        if minutes >= 60 && minutes % 60 == 0 {
+            let hrs = minutes / 60
+            return hrs == 1 ? "1 hr" : "\(hrs) hrs"
+        }
+        return "\(minutes) min"
+    }
+
+    private func sleepPresetOptions(current: Int, base: [Int]) -> [Int] {
+        var opts = base
+        if !opts.contains(current) {
+            opts.append(current)
+        }
+        return opts.sorted { a, b in
+            if a == 0 { return false }
+            if b == 0 { return true }
+            return a < b
+        }
+    }
+
+    @ViewBuilder
+    private func powerSpecMetricTile(label: String, value: String, toneColor: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.subheadline, design: .monospaced).weight(.bold))
+                .foregroundStyle(toneColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(vm.isNightMode ? Color.white.opacity(0.04) : Color.black.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(dividerColor.opacity(0.65), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func powerProfileColumn(
+        title: String,
+        systemImage: String,
+        accent: Color,
+        profile: Binding<PmsetProfileSettings>,
+        isBatteryColumn: Bool
+    ) -> some View {
+        let cur = profile.wrappedValue
+        let displayOpts = sleepPresetOptions(current: cur.displaySleep, base: [1, 2, 5, 10, 15, 30, 60, 0])
+        let sleepOpts = sleepPresetOptions(current: cur.systemSleep, base: [1, 5, 10, 15, 30, 60, 0])
+        let diskOpts = sleepPresetOptions(current: cur.diskSleep, base: [5, 10, 15, 30, 0])
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: systemImage)
+                    .foregroundStyle(accent)
+                Text(title)
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+            }
+
+            Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+
+            if cur.supportsPowerMode {
+                HStack {
+                    Text("Energy Mode")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Picker("", selection: profile.powerModeValue) {
+                        Text("Automatic").tag(0)
+                        Text("Low Power").tag(1)
+                        Text("High Power").tag(2)
+                    }
+                    .labelsHidden()
+                    .frame(width: 136)
+                }
+            } else if cur.supportsLowPowerMode {
+                Toggle(isOn: profile.lowPowerMode) {
+                    Text("Low Power Mode")
+                        .font(.caption.weight(.medium))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            HStack {
+                Text("Turn Display Off")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Picker("", selection: profile.displaySleep) {
+                    ForEach(displayOpts, id: \.self) { mins in
+                        Text(formatSleepOptionLabel(mins)).tag(mins)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 112)
+            }
+
+            HStack {
+                Text("System Sleep")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Picker("", selection: profile.systemSleep) {
+                    ForEach(sleepOpts, id: \.self) { mins in
+                        Text(formatSleepOptionLabel(mins)).tag(mins)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 112)
+            }
+
+            HStack {
+                Text("Put Hard Disks to Sleep")
+                    .font(.caption.weight(.medium))
+                Spacer()
+                Picker("", selection: profile.diskSleep) {
+                    ForEach(diskOpts, id: \.self) { mins in
+                        Text(formatSleepOptionLabel(mins)).tag(mins)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 112)
+            }
+
+            if isBatteryColumn && cur.supportsLessBright {
+                Toggle(isOn: profile.dimDisplayOnBattery) {
+                    Text("Slightly Dim Display on Battery")
+                        .font(.caption.weight(.medium))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            Toggle(isOn: profile.wakeForNetwork) {
+                Text("Wake for Network Access")
+                    .font(.caption.weight(.medium))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            if cur.supportsPowerNap {
+                Toggle(isOn: profile.powerNap) {
+                    Text("Enable Power Nap")
+                        .font(.caption.weight(.medium))
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            if cur.supportsGpuSwitch {
+                HStack {
+                    Text("Graphics Switching")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Picker("", selection: profile.gpuSwitch) {
+                        Text("Integrated").tag(0)
+                        Text("Discrete").tag(1)
+                        Text("Automatic").tag(2)
+                    }
+                    .labelsHidden()
+                    .frame(width: 124)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(vm.isNightMode ? Color.white.opacity(0.03) : Color.black.opacity(0.02))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(dividerColor.opacity(0.7), lineWidth: 1)
+        )
+    }
+
+    @ViewBuilder
+    private func batteryHistoryChartView(points: [BatteryLogPoint]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if points.count >= 2 {
+                GeometryReader { geo in
+                    let w = max(geo.size.width, 60)
+                    let h = max(geo.size.height, 60)
+                    let minTs = points.first?.timestamp ?? 0
+                    let maxTs = points.last?.timestamp ?? (minTs + 1)
+                    let span = max(maxTs - minTs, 1.0)
+                    let coords: [CGPoint] = points.map { pt in
+                        let x = CGFloat((pt.timestamp - minTs) / span) * w
+                        let clampedPct = max(0.0, min(100.0, pt.percent))
+                        let y = h - CGFloat(clampedPct / 100.0) * h
+                        return CGPoint(x: x, y: y)
+                    }
+
+                    ZStack {
+                        // Horizontal 25% / 50% / 75% reference lines
+                        ForEach([0.25, 0.5, 0.75], id: \.self) { frac in
+                            Path { p in
+                                let y = h * (1.0 - CGFloat(frac))
+                                p.move(to: CGPoint(x: 0, y: y))
+                                p.addLine(to: CGPoint(x: w, y: y))
+                            }
+                            .stroke(dividerColor.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                        }
+
+                        // Area fill
+                        Path { p in
+                            guard let first = coords.first, let last = coords.last else { return }
+                            p.move(to: CGPoint(x: first.x, y: h))
+                            p.addLine(to: first)
+                            for pt in coords.dropFirst() {
+                                p.addLine(to: pt)
+                            }
+                            p.addLine(to: CGPoint(x: last.x, y: h))
+                            p.closeSubpath()
+                        }
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.green.opacity(0.32), Color.green.opacity(0.03)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+
+                        // Battery curve stroke
+                        Path { p in
+                            guard let first = coords.first else { return }
+                            p.move(to: first)
+                            for pt in coords.dropFirst() {
+                                p.addLine(to: pt)
+                            }
+                        }
+                        .stroke(Color.green, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+
+                        // Sample points (green = on AC, orange = on battery)
+                        ForEach(Array(points.enumerated()), id: \.element.id) { idx, pt in
+                            let c = coords[idx]
+                            Circle()
+                                .fill(pt.isOnAC ? Color.green : Color.orange)
+                                .frame(width: 6, height: 6)
+                                .position(x: c.x, y: c.y)
+                                .help("\(pt.timestampLabel): \(Int(round(pt.percent)))% (\(pt.note))")
+                        }
+                    }
+                }
+                .frame(height: 112)
+
+                HStack {
+                    Text(points.first?.timestampLabel ?? "")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if points.count >= 3 {
+                        Text(points[points.count / 2].timestampLabel)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    Text(points.last?.timestampLabel ?? "")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 12) {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.green).frame(width: 7, height: 7)
+                        Text("On AC Power")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.orange).frame(width: 7, height: 7)
+                        Text("On Battery")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(points.count) samples (last 24h)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "chart.xyaxis.line")
+                        .foregroundStyle(.secondary)
+                    Text("Collecting battery samples — history will appear after a couple of charge/wake events.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func powerCubeFace(width: CGFloat) -> some View {
+        let report = vm.powerReport
+        let hasBatt = report?.hasBattery ?? true
+        let wideLayout = (width >= 820)
+        let summaryLine: String = {
+            guard let r = report else {
+                return vm.isLoadingPower ? "Reading macOS power & battery diagnostics..." : "Power diagnostics ready"
+            }
+            if !r.hasBattery {
+                return "Desktop Mac · \(r.adapterName) · AC Sleep & Wake Controls"
+            }
+            let pctStr = r.batteryPercent.map { "\($0)%" } ?? "--%"
+            let wattStr = r.adapterWatts.map { " · \($0)W Adapter" } ?? ""
+            return "\(pctStr) · \(r.timeRemainingLabel)\(wattStr)"
+        }()
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
+                    Button {
+                        vm.showCubeFace(.main)
+                    } label: {
+                        Label("Apps", systemImage: "chevron.left")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hasBatt ? "MacBook Power & Battery" : "Mac Power & Sleep")
+                            .font(.headline)
+                        Text(summaryLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        vm.loadPowerStatus()
+                    } label: {
+                        Label(vm.isLoadingPower ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(vm.isLoadingPower || vm.isApplyingPower)
+
+                    if vm.hasPendingPowerChanges {
+                        Button {
+                            vm.discardPowerChanges()
+                        } label: {
+                            Label("Discard", systemImage: "arrow.uturn.backward")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                        .disabled(vm.isApplyingPower)
+                    }
+
+                    Button {
+                        vm.applyPowerChanges()
+                    } label: {
+                        Label(vm.isApplyingPower ? "Applying..." : "Apply Power Changes", systemImage: "checkmark.shield.fill")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: vm.hasPendingPowerChanges ? .lightBlue : .neutralGrey, isNightMode: vm.isNightMode))
+                    .disabled(!vm.hasPendingPowerChanges || vm.isApplyingPower)
+                    .help("Apply all pending Battery & AC pmset changes in a single admin prompt")
+                }
+
+                if let note = vm.powerStatusNote, !note.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: note.lowercased().contains("error") || note.lowercased().contains("cancel") || note.lowercased().contains("fail")
+                            ? "exclamationmark.triangle.fill"
+                            : "info.circle.fill")
+                            .foregroundStyle(note.lowercased().contains("applied") ? Color.green : Color.orange)
+                        Text(note)
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                }
+
+                // Card 1: Xguard Power & Schedule Guard
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: vm.travelModePauseReason != nil ? "pause.circle.fill" : "bolt.shield.fill")
+                            .foregroundStyle(vm.travelModePauseReason != nil ? Color.orange : Color.green)
+                        Text("Xguard Power & Schedule Guard")
+                            .font(.subheadline.weight(.bold))
+                        Spacer()
+                        Text(vm.travelModePauseReason != nil
+                            ? "Paused: \(vm.travelModePauseReason!)"
+                            : "\(vm.isOnBatteryPower ? "Battery Power" : "AC Power") · \(vm.isHotspotOrConstrained ? "Hotspot / Low-Data" : "Standard Network")")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(vm.travelModePauseReason != nil ? Color.orange : .secondary)
+                    }
+
+                    Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+
+                    Toggle(isOn: Binding(
+                        get: { vm.pauseOnBatteryOrHotspot },
+                        set: { vm.setPauseOnBatteryOrHotspot($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Pause Xguard Updates on Battery / Hotspot")
+                                .font(.subheadline.weight(.medium))
+                            Text("Automatically defers scheduled & batch app updates when running on MacBook battery or iPhone hotspot.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    HStack(alignment: .center, spacing: 12) {
+                        Toggle(isOn: Binding(
+                            get: { vm.quietHoursEnabled },
+                            set: { vm.setQuietHoursEnabled($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Quiet Hours (\(vm.quietStartHour):00–\(vm.quietEndHour):00)")
+                                    .font(.subheadline.weight(.medium))
+                                Text("Skip automatic background checks and updates during overnight quiet hours.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        if vm.quietHoursEnabled {
+                            Spacer()
+                            HStack(spacing: 8) {
+                                Picker("From", selection: Binding(
+                                    get: { vm.quietStartHour },
+                                    set: { vm.setQuietStartHour($0) }
+                                )) {
+                                    ForEach(0..<24, id: \.self) { h in
+                                        Text(String(format: "%02d:00", h)).tag(h)
+                                    }
+                                }
+                                .frame(width: 112)
+
+                                Picker("To", selection: Binding(
+                                    get: { vm.quietEndHour },
+                                    set: { vm.setQuietEndHour($0) }
+                                )) {
+                                    ForEach(0..<24, id: \.self) { h in
+                                        Text(String(format: "%02d:00", h)).tag(h)
+                                    }
+                                }
+                                .frame(width: 102)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                // Card 2: Battery Health & Hardware Specs (MacBooks / UPS)
+                if hasBatt {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "battery.100.bolt")
+                                .foregroundStyle(Color.green)
+                            Text("Battery Health & Hardware Specs")
+                                .font(.subheadline.weight(.bold))
+                            Spacer()
+                            if let r = report {
+                                Text("Updated \(r.collectedAt)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+
+                        if let r = report {
+                            let condTone: Color = r.condition.lowercased().contains("normal") ? .green : .orange
+                            let maxCapStr = r.maxCapacityPercent.map { "\($0)%" } ?? "N/A"
+                            let cycleStr = r.cycleCount.map { "\($0) cycles" } ?? "N/A"
+                            let mahStr: String = {
+                                if let f = r.fullChargeMah, let d = r.designCapacityMah {
+                                    return "\(f) / \(d) mAh"
+                                } else if let f = r.fullChargeMah {
+                                    return "\(f) mAh"
+                                }
+                                return "N/A"
+                            }()
+                            let adapterStr = r.adapterWatts.map { "\($0)W USB-C" } ?? r.adapterName
+                            let tempStr = r.temperatureC.map { String(format: "%.1f °C", $0) } ?? "N/A"
+
+                            LazyVGrid(
+                                columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: wideLayout ? 3 : 2),
+                                spacing: 10
+                            ) {
+                                powerSpecMetricTile(label: "Condition", value: r.condition, toneColor: condTone)
+                                powerSpecMetricTile(label: "Max Capacity", value: maxCapStr, toneColor: .primary)
+                                powerSpecMetricTile(label: "Cycle Count", value: cycleStr, toneColor: .primary)
+                                powerSpecMetricTile(label: "Charge Capacity", value: mahStr, toneColor: .primary)
+                                powerSpecMetricTile(label: "Power Source / Adapter", value: adapterStr, toneColor: r.externalConnected ? .green : .orange)
+                                powerSpecMetricTile(label: "Battery Temperature", value: tempStr, toneColor: .primary)
+                            }
+                        } else {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Reading battery condition, cycle count & temperature...")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 8)
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+                }
+
+                // Card 3: Energy Mode, Sleep & Wake Controls (pmset)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "slider.horizontal.3")
+                            .foregroundStyle(Color.accentColor)
+                        Text("Energy Mode, Sleep & Wake Controls")
+                            .font(.subheadline.weight(.bold))
+                        Spacer()
+                        if vm.hasPendingPowerChanges {
+                            Text("Pending edits — click Apply Power Changes")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.orange)
+                        } else {
+                            Text("Synced with macOS pmset")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+
+                    if report == nil && vm.isLoadingPower {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Reading pmset Battery & AC power profiles...")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 8)
+                    } else {
+                        let supportsAnyLowPower = hasBatt && (
+                            vm.draftBatteryProfile.supportsPowerMode
+                            || vm.draftBatteryProfile.supportsLowPowerMode
+                            || vm.draftAcProfile.supportsPowerMode
+                            || vm.draftAcProfile.supportsLowPowerMode
+                        )
+                        if supportsAnyLowPower {
+                            HStack(spacing: 10) {
+                                Text("Quick Low Power Rule")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Picker("", selection: Binding(
+                                    get: { vm.currentLowPowerRuleIndex },
+                                    set: { vm.applyLowPowerRulePreset($0) }
+                                )) {
+                                    Text("Never").tag(0)
+                                    Text("Only on Battery").tag(1)
+                                    Text("Only on Adapter").tag(2)
+                                    Text("Always").tag(3)
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                            }
+                        }
+
+                        if wideLayout && hasBatt {
+                            HStack(alignment: .top, spacing: 12) {
+                                powerProfileColumn(
+                                    title: "On Battery",
+                                    systemImage: "battery.50",
+                                    accent: .orange,
+                                    profile: $vm.draftBatteryProfile,
+                                    isBatteryColumn: true
+                                )
+                                powerProfileColumn(
+                                    title: "On Power Adapter",
+                                    systemImage: "powerplug.fill",
+                                    accent: .green,
+                                    profile: $vm.draftAcProfile,
+                                    isBatteryColumn: false
+                                )
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 12) {
+                                if hasBatt {
+                                    powerProfileColumn(
+                                        title: "On Battery",
+                                        systemImage: "battery.50",
+                                        accent: .orange,
+                                        profile: $vm.draftBatteryProfile,
+                                        isBatteryColumn: true
+                                    )
+                                }
+                                powerProfileColumn(
+                                    title: "On Power Adapter",
+                                    systemImage: "powerplug.fill",
+                                    accent: .green,
+                                    profile: $vm.draftAcProfile,
+                                    isBatteryColumn: false
+                                )
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                // Card 4: 24-Hour Charge Log & Apple System Settings Shortcuts
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: hasBatt ? "chart.line.uptrend.xyaxis" : "gearshape.2.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text(hasBatt ? "24-Hour Charge & Wake Log" : "macOS Power & Menu Bar Settings")
+                            .font(.subheadline.weight(.bold))
+                        Spacer()
+                    }
+
+                    Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
+
+                    if hasBatt {
+                        batteryHistoryChartView(points: report?.historyPoints ?? [])
+                        Rectangle().fill(dividerColor.opacity(0.5)).frame(height: 1)
+                    }
+
+                    CenteredWrapLayout(spacing: 8, lineSpacing: 6) {
+                        Button {
+                            if let u = URL(string: "x-apple.systempreferences:com.apple.Battery-Settings.extension") {
+                                NSWorkspace.shared.open(u)
+                            }
+                        } label: {
+                            Label("Apple Battery Settings (Optimized Charging)…", systemImage: "bolt.badge.checkmark")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+
+                        Button {
+                            if let u = URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension") {
+                                NSWorkspace.shared.open(u)
+                            }
+                        } label: {
+                            Label("Menu Bar Options…", systemImage: "menubar.rectangle")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    }
+
+                    Text("macOS reserves Optimized Battery Charging, 80% Charge Limit, and Menu Bar Battery Percentage for Apple System Settings.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+            }
+            .padding(20)
+        }
+    }
+
     @ViewBuilder
     private func myMacCubeFace(width: CGFloat) -> some View {
         let splitColumns = (width >= 860)
@@ -9212,25 +10402,30 @@ struct DashboardView: View {
             .help("Empty caches and re-scan /Applications & update feeds")
 
             Button {
-                showBatteryPopover.toggle()
+                vm.showCubeFace(.power, toggleIfSame: true)
             } label: {
-                Image(systemName: vm.travelModePauseReason != nil
-                    ? (vm.isWithinQuietHours() ? "moon.zzz.fill" : "battery.25")
-                    : "battery.100.bolt")
-                .accessibilityLabel("Battery & Travel Guard")
+                HStack(spacing: 4) {
+                    Image(systemName: vm.travelModePauseReason != nil
+                        ? (vm.isWithinQuietHours() ? "moon.zzz.fill" : "battery.25")
+                        : "battery.100.bolt")
+                    if let pct = vm.liveBatteryPercent {
+                        Text("\(pct)%")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                    }
+                }
+                .accessibilityLabel("Power & Battery Control")
             }
             .buttonStyle(SoftActionButtonStyle(
-                tone: vm.travelModePauseReason != nil
-                    ? .lightOrange
-                    : ((vm.pauseOnBatteryOrHotspot || vm.quietHoursEnabled) ? .lightGreen : .neutralGrey),
+                tone: vm.activeCubeFace == .power
+                    ? .lightBlue
+                    : (vm.travelModePauseReason != nil
+                        ? .lightOrange
+                        : ((vm.pauseOnBatteryOrHotspot || vm.quietHoursEnabled) ? .lightGreen : .neutralGrey)),
                 isNightMode: vm.isNightMode
             ))
             .help(vm.travelModePauseReason != nil
-                ? "Battery & Travel Guard (Paused: \(vm.travelModePauseReason!)) — Click to adjust Battery/Hotspot & Quiet Hours"
-                : "Battery & Travel Guard — Pause updates on MacBook battery, hotspot, or Quiet Hours")
-            .popover(isPresented: $showBatteryPopover, arrowEdge: .bottom) {
-                batterySchedulePopover
-            }
+                ? "Power & Battery Control (Paused: \(vm.travelModePauseReason!)) — Click to open MacBook Power & Battery 3D panel"
+                : "Power & Battery Control — Open MacBook Power, Sleep, Health & Schedule Guard 3D panel")
 
             if hasUpdatableApps {
                 Button {
@@ -9252,84 +10447,6 @@ struct DashboardView: View {
             .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
             .disabled(vm.isScanning || vm.isUpdating || !hasUpdatableApps)
         }
-    }
-
-    @ViewBuilder
-    private var batterySchedulePopover: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: vm.travelModePauseReason != nil ? "pause.circle.fill" : "bolt.shield.fill")
-                    .foregroundStyle(vm.travelModePauseReason != nil ? Color.orange : Color.green)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Power & Schedule Guard")
-                        .font(.headline)
-                    Text(vm.travelModePauseReason != nil
-                        ? "Paused: \(vm.travelModePauseReason!)"
-                        : "\(vm.isOnBatteryPower ? "Battery Power" : "AC Power") · \(vm.isHotspotOrConstrained ? "Hotspot / Low-Data" : "Standard Network")")
-                        .font(.caption)
-                        .foregroundStyle(vm.travelModePauseReason != nil ? Color.orange : .secondary)
-                }
-            }
-
-            Divider()
-
-            Toggle(isOn: Binding(
-                get: { vm.pauseOnBatteryOrHotspot },
-                set: { vm.setPauseOnBatteryOrHotspot($0) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Pause on Battery / Hotspot")
-                        .font(.subheadline.weight(.medium))
-                    Text("Defer scheduled & batch updates on MacBook battery or iPhone hotspot.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-
-            Toggle(isOn: Binding(
-                get: { vm.quietHoursEnabled },
-                set: { vm.setQuietHoursEnabled($0) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Quiet Hours (\(vm.quietStartHour):00–\(vm.quietEndHour):00)")
-                        .font(.subheadline.weight(.medium))
-                    Text("Avoid automatic updates during overnight quiet hours.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-
-            if vm.quietHoursEnabled {
-                HStack(spacing: 12) {
-                    Picker("From", selection: Binding(
-                        get: { vm.quietStartHour },
-                        set: { vm.setQuietStartHour($0) }
-                    )) {
-                        ForEach(0..<24, id: \.self) { h in
-                            Text(String(format: "%02d:00", h)).tag(h)
-                        }
-                    }
-                    .frame(width: 118)
-
-                    Picker("To", selection: Binding(
-                        get: { vm.quietEndHour },
-                        set: { vm.setQuietEndHour($0) }
-                    )) {
-                        ForEach(0..<24, id: \.self) { h in
-                            Text(String(format: "%02d:00", h)).tag(h)
-                        }
-                    }
-                    .frame(width: 105)
-                }
-                .controlSize(.small)
-            }
-        }
-        .padding(14)
-        .frame(width: 310)
     }
 
     @ViewBuilder
@@ -9422,6 +10539,12 @@ struct DashboardView: View {
                             .frame(width: geo.size.width, height: geo.size.height)
                             .background(bodyBg)
                             .allowsHitTesting(vm.activeCubeFace == .myMac)
+                            .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
+                    } else if vm.activeCubeFace == .power {
+                        powerCubeFace(width: geo.size.width)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .background(bodyBg)
+                            .allowsHitTesting(vm.activeCubeFace == .power)
                             .transition(.cubeTurn(width: geo.size.width, forward: vm.cubeForward))
                     } else {
                         aboutCubeFace
