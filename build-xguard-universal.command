@@ -3915,7 +3915,7 @@ final class UpdaterViewModel: ObservableObject {
             let battOut = self.runShell("/usr/bin/pmset -g batt 2>/dev/null || true").stdout
             let onBatt = battOut.contains("Battery Power")
             var livePct: Int? = nil
-            if let pctRange = battOut.range(of: "\d+%", options: .regularExpression) {
+            if let pctRange = battOut.range(of: "\\d+%", options: .regularExpression) {
                 livePct = Int(String(battOut[pctRange]).replacingOccurrences(of: "%", with: ""))
             }
 
@@ -5428,7 +5428,7 @@ final class UpdaterViewModel: ObservableObject {
             guard let date = logDf.date(from: prefix) else { continue }
             let ts = date.timeIntervalSince1970
             guard ts >= cutoff && ts <= now + 60 else { continue }
-            guard let pctRange = line.range(of: "\d+%", options: .regularExpression) else { continue }
+            guard let pctRange = line.range(of: "\\d+%", options: .regularExpression) else { continue }
             let numStr = String(line[pctRange]).replacingOccurrences(of: "%", with: "")
             guard let pct = Double(numStr), pct >= 0 && pct <= 100 else { continue }
             let onAc = line.contains("Using AC")
@@ -5529,7 +5529,7 @@ final class UpdaterViewModel: ObservableObject {
             var isFullyCharged = false
             var timeRemaining = "Calculating..."
 
-            if let pctRange = battOut.range(of: "\d+%", options: .regularExpression) {
+            if let pctRange = battOut.range(of: "\\d+%", options: .regularExpression) {
                 livePercent = Int(String(battOut[pctRange]).replacingOccurrences(of: "%", with: ""))
             }
             let lowerBatt = battOut.lowercased()
@@ -5539,7 +5539,7 @@ final class UpdaterViewModel: ObservableObject {
             if lowerBatt.contains("charged;") || lowerBatt.contains("finishing charge") {
                 isFullyCharged = lowerBatt.contains("charged;")
             }
-            if let remRange = battOut.range(of: "\d+:\d+\s+remaining", options: .regularExpression) {
+            if let remRange = battOut.range(of: "\\d+:\\d+\\s+remaining", options: .regularExpression) {
                 timeRemaining = String(battOut[remRange])
             } else if isFullyCharged {
                 timeRemaining = "Fully Charged"
@@ -5603,22 +5603,22 @@ final class UpdaterViewModel: ObservableObject {
             }
 
             if hasBattery {
-                let ioregOut = self.runShell("/usr/sbin/ioreg -rw0 -c AppleSmartBattery 2>/dev/null | grep -E '"CycleCount"|"DesignCapacity"|"AppleRawMaxCapacity"|"NominalChargeCapacity"|"Temperature"|"Watts"' || true").stdout
+                let ioregOut = self.runShell("/usr/sbin/ioreg -rw0 -c AppleSmartBattery 2>/dev/null | grep -E '\"CycleCount\"|\"DesignCapacity\"|\"AppleRawMaxCapacity\"|\"NominalChargeCapacity\"|\"Temperature\"|\"Watts\"' || true").stdout
                 for rawLine in ioregOut.components(separatedBy: .newlines) {
                     let line = rawLine.trimmingCharacters(in: .whitespaces)
-                    if line.contains(""CycleCount"") && cycleCount == nil,
+                    if line.contains("\"CycleCount\"") && cycleCount == nil,
                        let eq = line.split(separator: "=").last,
                        let val = Int(eq.trimmingCharacters(in: .whitespaces)) {
                         cycleCount = val
-                    } else if line.contains(""DesignCapacity"") && designMah == nil,
+                    } else if line.contains("\"DesignCapacity\"") && designMah == nil,
                               let eq = line.split(separator: "=").last,
                               let val = Int(eq.trimmingCharacters(in: .whitespaces)), val > 500 {
                         designMah = val
-                    } else if (line.contains(""AppleRawMaxCapacity"") || line.contains(""NominalChargeCapacity"")) && fullMah == nil,
+                    } else if (line.contains("\"AppleRawMaxCapacity\"") || line.contains("\"NominalChargeCapacity\"")) && fullMah == nil,
                               let eq = line.split(separator: "=").last,
                               let val = Int(eq.trimmingCharacters(in: .whitespaces)), val > 500 {
                         fullMah = val
-                    } else if line.contains(""Temperature"") && tempC == nil,
+                    } else if line.contains("\"Temperature\"") && tempC == nil,
                               let eq = line.split(separator: "=").last,
                               let rawTemp = Double(eq.trimmingCharacters(in: .whitespaces)) {
                         let cand1 = (rawTemp / 100.0) - 273.15
