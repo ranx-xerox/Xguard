@@ -8218,7 +8218,7 @@ struct DashboardView: View {
                                     case .suspicious: return .red
                                     case .review, .orphaned: return .orange
                                     case .xguard: return Color.accentColor
-                                    case .verified: return .green
+                                    case .trusted, .verified: return .green
                                     }
                                 }()
                                 HStack(spacing: 8) {
@@ -8232,7 +8232,7 @@ struct DashboardView: View {
                                     Spacer()
                                     Text("\(agent.riskLevel.rawValue) · \(agent.riskReason)")
                                         .font(.caption2)
-                                        .foregroundStyle(agent.riskLevel == .suspicious ? .red : ((agent.riskLevel == .review || agent.riskLevel == .orphaned) ? .orange : .secondary))
+                                        .foregroundStyle(agent.riskLevel == .suspicious ? .red : ((agent.riskLevel == .review || agent.riskLevel == .orphaned) ? .orange : (agent.riskLevel == .trusted ? .green : .secondary)))
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                 }
