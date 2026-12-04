@@ -579,6 +579,7 @@ enum AgentRiskLevel: String, CaseIterable, Identifiable {
     case suspicious = "SUSPECT"
     case review = "REVIEW"
     case orphaned = "ORPHANED"
+    case trusted = "TRUSTED"
     case verified = "SIGNED"
     case xguard = "XGUARD"
     var id: String { rawValue }
@@ -588,6 +589,7 @@ enum AgentFilterMode: String, CaseIterable, Identifiable {
     case all = "All"
     case attention = "Suspect & Review"
     case orphaned = "Orphaned"
+    case trusted = "Trusted"
     case active = "Active"
     var id: String { rawValue }
 }
@@ -634,6 +636,7 @@ struct LaunchAgentEntry: Identifiable {
     let isOrphaned: Bool
     let isSelfXguard: Bool
     let requiresAdmin: Bool
+    let isUserTrusted: Bool
     let riskLevel: AgentRiskLevel
     let riskReason: String
     let teamIdentifier: String?
@@ -726,11 +729,8 @@ final class UpdaterViewModel: ObservableObject {
     @Published var pendingReleaseVer: String? = nil
     @Published var pendingReleaseUrl: String? = nil
     @Published var pendingReleaseShaUrl: String? = nil
-    @Published var pendingReleaseShaUseAuth: Bool = false
     @Published var pendingReleaseIsPkg: Bool = false
-    @Published var pendingReleaseUseAuth: Bool = false
     @Published var pendingReleasePage: String = ""
-    @Published var pendingNeedsToken: Bool = false
     @Published var firewallEnabled: Bool? = nil
     @Published var firewallDetail: String = "Checking macOS Firewall..."
     @Published var stealthEnabled: Bool? = nil
@@ -3310,8 +3310,6 @@ final class UpdaterViewModel: ObservableObject {
 
     private let selfRepoStorageKey = "SequoiaGuardSelfUpdateRepo"
     private let defaultSelfUpdateRepo = "ranx-xerox/Xguard"
-    private let keychainService = "com.sequoia.depguard.github"
-    private let keychainAccount = "self-update-token"
 
     func currentSelfUpdateRepo() -> String {
         let saved = UserDefaults.standard.string(forKey: selfRepoStorageKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -3327,123 +3325,6 @@ final class UpdaterViewModel: ObservableObject {
             .replacingOccurrences(of: "https://github.com/", with: "")
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         UserDefaults.standard.set(cleaned, forKey: selfRepoStorageKey)
-    }
-
-    private var sessionGitHubToken: String? = nil
-
-    private func tokenVaultPaths() -> (dir: String, keyPath: String, tokenPath: String) {
-        let dir = homePath("Library/Application Support/Xguard")
-        return (dir, dir + "/.gh_key", dir + "/.gh_pat")
-    }
-
-    private func loadLegacyKeychainToken() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess,
-              let data = result as? Data,
-              let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty else {
-            return nil
-        }
-        return token
-    }
-
-    private func deleteLegacyKeychainToken() {
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
-    }
-
-    func hasGitHubToken() -> Bool {
-        if let tok = sessionGitHubToken, !tok.isEmpty { return true }
-        let paths = tokenVaultPaths()
-        if FileManager.default.fileExists(atPath: paths.tokenPath) { return true }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
-    }
-
-    func loadGitHubToken() -> String? {
-        if let cached = sessionGitHubToken, !cached.isEmpty {
-            return cached
-        }
-        let fm = FileManager.default
-        let paths = tokenVaultPaths()
-        if let keyData = fm.contents(atPath: paths.keyPath),
-           let sealedData = fm.contents(atPath: paths.tokenPath),
-           keyData.count == 32,
-           let box = try? AES.GCM.SealedBox(combined: sealedData),
-           let plain = try? AES.GCM.open(box, using: SymmetricKey(data: keyData)),
-           let token = String(data: plain, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !token.isEmpty {
-            sessionGitHubToken = token
-            return token
-        }
-        if let legacy = loadLegacyKeychainToken() {
-            if saveGitHubToken(legacy) {
-                deleteLegacyKeychainToken()
-            }
-            sessionGitHubToken = legacy
-            return legacy
-        }
-        return nil
-    }
-
-    @discardableResult
-    func saveGitHubToken(_ rawToken: String) -> Bool {
-        let token = rawToken
-            .replacingOccurrences(of: "\"", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        deleteLegacyKeychainToken()
-        let fm = FileManager.default
-        let paths = tokenVaultPaths()
-        if token.isEmpty {
-            sessionGitHubToken = nil
-            try? fm.removeItem(atPath: paths.tokenPath)
-            try? fm.removeItem(atPath: paths.keyPath)
-            return true
-        }
-        guard let tokenData = token.data(using: .utf8) else { return false }
-        try? fm.createDirectory(atPath: paths.dir, withIntermediateDirectories: true)
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.dir)
-
-        let key: SymmetricKey
-        if let existingKeyData = fm.contents(atPath: paths.keyPath), existingKeyData.count == 32 {
-            key = SymmetricKey(data: existingKeyData)
-        } else {
-            key = SymmetricKey(size: .bits256)
-            let rawKey = key.withUnsafeBytes { Data($0) }
-            guard fm.createFile(atPath: paths.keyPath, contents: rawKey, attributes: [.posixPermissions: 0o600]) else {
-                return false
-            }
-        }
-        guard let sealed = try? AES.GCM.seal(tokenData, using: key),
-              let combined = sealed.combined else {
-            return false
-        }
-        try? fm.removeItem(atPath: paths.tokenPath)
-        guard fm.createFile(atPath: paths.tokenPath, contents: combined, attributes: [.posixPermissions: 0o600]) else {
-            return false
-        }
-        sessionGitHubToken = token
-        return true
     }
 
     private func fetchJSONSync(
@@ -3483,38 +3364,19 @@ final class UpdaterViewModel: ObservableObject {
         return (status, outData, outError)
     }
 
-    private func downloadReleaseArchive(urlString: String, to destinationPath: String, authToken: String?) -> (ok: Bool, error: String) {
+    private func downloadReleaseArchive(urlString: String, to destinationPath: String) -> (ok: Bool, error: String) {
         guard let url = URL(string: urlString), url.scheme == "https" else {
             return (false, "Invalid HTTPS release asset URL.")
         }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        var args = ["-fsSL", "-A", "Xguard/1.0"]
-        var stdinPipe: Pipe? = nil
-        if let token = authToken, !token.isEmpty {
-            args.append(contentsOf: ["-K", "-"])
-            stdinPipe = Pipe()
-            proc.standardInput = stdinPipe
-        }
-        args.append(contentsOf: ["-o", destinationPath, urlString])
-        proc.arguments = args
+        proc.arguments = ["-fsSL", "-A", "Xguard/1.0", "-o", destinationPath, urlString]
 
         let errPipe = Pipe()
         proc.standardError = errPipe
 
         do {
             try proc.run()
-            if let pipe = stdinPipe, let token = authToken {
-                let safeTok = token
-                    .replacingOccurrences(of: "\"", with: "")
-                    .replacingOccurrences(of: "\n", with: "")
-                    .replacingOccurrences(of: "\r", with: "")
-                let cfg = "header = \"Authorization: Bearer \(safeTok)\"\nheader = \"Accept: application/octet-stream\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\n"
-                if let cfgData = cfg.data(using: .utf8) {
-                    pipe.fileHandleForWriting.write(cfgData)
-                }
-                try? pipe.fileHandleForWriting.close()
-            }
             proc.waitUntilExit()
             let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -3540,15 +3402,11 @@ final class UpdaterViewModel: ObservableObject {
     private func installSelfUpdate(
         downloadUrl: String,
         newVersion: String,
-        usePrivateAuth: Bool,
         isPkg: Bool,
-        shaUrl: String?,
-        shaUseAuth: Bool
+        shaUrl: String?
     ) {
         let currentAppPath = Bundle.main.bundlePath
         let expectedBundleId = Bundle.main.bundleIdentifier ?? "com.sequoia.depguard"
-        let token = usePrivateAuth ? loadGitHubToken() : nil
-        let shaToken = shaUseAuth ? (token ?? loadGitHubToken()) : nil
         statusMessage = "Downloading Xguard v\(newVersion)..."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -3557,8 +3415,10 @@ final class UpdaterViewModel: ObservableObject {
             try? fm.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
             defer { try? fm.removeItem(atPath: tmpDir) }
 
-            let archivePath = tmpDir + (isPkg ? "/update.pkg" : "/update.zip")
-            let dlRes = self.downloadReleaseArchive(urlString: downloadUrl, to: archivePath, authToken: token)
+            let lowerDl = downloadUrl.lowercased()
+            let isDmg = !isPkg && lowerDl.hasSuffix(".dmg")
+            let archivePath = tmpDir + (isPkg ? "/update.pkg" : (isDmg ? "/update.dmg" : "/update.zip"))
+            let dlRes = self.downloadReleaseArchive(urlString: downloadUrl, to: archivePath)
             guard dlRes.ok else {
                 DispatchQueue.main.async {
                     self.statusMessage = "Self-update download failed."
@@ -3569,7 +3429,7 @@ final class UpdaterViewModel: ObservableObject {
 
             if let sUrl = shaUrl {
                 let shaFilePath = tmpDir + "/release.sha256"
-                let shaDl = self.downloadReleaseArchive(urlString: sUrl, to: shaFilePath, authToken: shaToken)
+                let shaDl = self.downloadReleaseArchive(urlString: sUrl, to: shaFilePath)
                 guard shaDl.ok else {
                     DispatchQueue.main.async {
                         self.statusMessage = "Rejected self-update: failed downloading .sha256 checksum."
@@ -3693,11 +3553,43 @@ final class UpdaterViewModel: ObservableObject {
             }
 
             try? fm.createDirectory(atPath: extractDir, withIntermediateDirectories: true)
-            let unz = self.runShell("ditto -xk " + self.shellEscape(archivePath) + " " + self.shellEscape(extractDir))
-            guard unz.status == 0,
-                  let appName = (try? fm.contentsOfDirectory(atPath: extractDir))?.first(where: { $0.hasSuffix(".app") }) else {
+            if isDmg {
+                let mountRes = self.mountDmgSilently(dmgPath: archivePath, tmpDir: tmpDir)
+                defer {
+                    if let mp = mountRes.mountPoint {
+                        _ = self.runShell("/usr/bin/hdiutil detach " + self.shellEscape(mp) + " -force >/dev/null 2>&1 || true")
+                    }
+                    if let cdr = mountRes.convertedImage {
+                        try? fm.removeItem(atPath: cdr)
+                    }
+                }
+                guard let mp = mountRes.mountPoint,
+                      let foundApp = self.findAppBundle(inside: mp, preferredName: "Xguard.app", maxDepth: 2) else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Could not open Xguard.dmg release archive."
+                    }
+                    return
+                }
+                let copiedApp = extractDir + "/" + URL(fileURLWithPath: foundApp).lastPathComponent
+                let cpDmg = self.runShell("ditto " + self.shellEscape(foundApp) + " " + self.shellEscape(copiedApp))
+                guard cpDmg.status == 0 else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Could not copy Xguard.app from disk image."
+                    }
+                    return
+                }
+            } else {
+                let unz = self.runShell("ditto -xk " + self.shellEscape(archivePath) + " " + self.shellEscape(extractDir))
+                guard unz.status == 0 else {
+                    DispatchQueue.main.async {
+                        self.statusMessage = "Could not extract Xguard.app from release archive."
+                    }
+                    return
+                }
+            }
+            guard let appName = (try? fm.contentsOfDirectory(atPath: extractDir))?.first(where: { $0.hasSuffix(".app") }) else {
                 DispatchQueue.main.async {
-                    self.statusMessage = "Could not extract Xguard.app from release archive."
+                    self.statusMessage = "Could not locate Xguard.app inside release archive."
                 }
                 return
             }
@@ -3753,10 +3645,8 @@ final class UpdaterViewModel: ObservableObject {
         installSelfUpdate(
             downloadUrl: dlUrl,
             newVersion: ver,
-            usePrivateAuth: pendingReleaseUseAuth,
             isPkg: pendingReleaseIsPkg,
-            shaUrl: pendingReleaseShaUrl,
-            shaUseAuth: pendingReleaseShaUseAuth
+            shaUrl: pendingReleaseShaUrl
         )
     }
 
@@ -4674,6 +4564,59 @@ final class UpdaterViewModel: ObservableObject {
         return (.verified, team.isEmpty ? "Valid signature" : "Signed Vendor (\(team))", team.isEmpty ? nil : team)
     }
 
+    private struct TrustedAgentRecord: Codable, Equatable {
+        let label: String
+        let plistPath: String
+        let programPath: String
+        let teamIdentifier: String?
+        let trustedAt: TimeInterval
+    }
+
+    private func trustedAgentsFilePath() -> String {
+        return homePath(".config/sequoiaguard/trusted-agents.json")
+    }
+
+    private func loadTrustedAgentMap() -> [String: TrustedAgentRecord] {
+        let path = trustedAgentsFilePath()
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let decoded = try? JSONDecoder().decode([String: TrustedAgentRecord].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveTrustedAgentMap(_ map: [String: TrustedAgentRecord]) {
+        let path = trustedAgentsFilePath()
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(map) {
+            try? data.write(to: URL(fileURLWithPath: path))
+        }
+    }
+
+    func trustLaunchAgent(_ agent: LaunchAgentEntry) {
+        guard !agent.isSelfXguard, !agent.isOrphaned else { return }
+        var map = loadTrustedAgentMap()
+        map[agent.plistPath] = TrustedAgentRecord(
+            label: agent.label,
+            plistPath: agent.plistPath,
+            programPath: agent.programPath ?? "",
+            teamIdentifier: agent.teamIdentifier,
+            trustedAt: Date().timeIntervalSince1970
+        )
+        saveTrustedAgentMap(map)
+        agentsStatusNote = "Added \(agent.label) to Trusted Agents allowlist."
+        loadLaunchAgents()
+    }
+
+    func untrustLaunchAgent(_ agent: LaunchAgentEntry) {
+        var map = loadTrustedAgentMap()
+        map.removeValue(forKey: agent.plistPath)
+        saveTrustedAgentMap(map)
+        agentsStatusNote = "Removed \(agent.label) from Trusted Agents allowlist."
+        loadLaunchAgents()
+    }
+
     func loadLaunchAgents() {
         guard !isLoadingAgents else { return }
         isLoadingAgents = true
@@ -4681,6 +4624,7 @@ final class UpdaterViewModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let fm = FileManager.default
+            let trustedMap = self.loadTrustedAgentMap()
             let dirs: [(path: String, scope: String, needsAdmin: Bool)] = [
                 (self.homePath("Library/LaunchAgents"), "User Agent", false),
                 ("/Library/LaunchAgents", "Global Agent", true),
@@ -4739,6 +4683,19 @@ final class UpdaterViewModel: ObservableObject {
                         sigCache: &sigCache
                     )
 
+                    let isOrphanFinal = (orphaned || risk.level == .orphaned)
+                    var userTrusted = false
+                    var finalLevel = risk.level
+                    var finalReason = risk.reason
+                    if !isSelf, !isOrphanFinal,
+                       let savedTrust = trustedMap[fullPath],
+                       savedTrust.programPath == (progPath ?? ""),
+                       savedTrust.teamIdentifier == risk.teamId {
+                        userTrusted = true
+                        finalLevel = .trusted
+                        finalReason = "Trusted by user (" + risk.reason + ")"
+                    }
+
                     entries.append(LaunchAgentEntry(
                         id: fullPath,
                         label: label,
@@ -4747,11 +4704,12 @@ final class UpdaterViewModel: ObservableObject {
                         programPath: progPath,
                         runAtLoad: runAtLoad,
                         isEnabled: isEnabled,
-                        isOrphaned: orphaned || risk.level == .orphaned,
+                        isOrphaned: isOrphanFinal,
                         isSelfXguard: isSelf,
                         requiresAdmin: dir.needsAdmin,
-                        riskLevel: risk.level,
-                        riskReason: risk.reason,
+                        isUserTrusted: userTrusted,
+                        riskLevel: finalLevel,
+                        riskReason: finalReason,
                         teamIdentifier: risk.teamId
                     ))
                 }
@@ -4763,7 +4721,8 @@ final class UpdaterViewModel: ObservableObject {
                 case .review: return 1
                 case .orphaned: return 2
                 case .xguard: return 3
-                case .verified: return 4
+                case .trusted: return 4
+                case .verified: return 5
                 }
             }
 
@@ -4776,6 +4735,7 @@ final class UpdaterViewModel: ObservableObject {
             let suspectCount = entries.filter { $0.riskLevel == .suspicious }.count
             let reviewCount = entries.filter { $0.riskLevel == .review }.count
             let orphanCount = entries.filter { $0.isOrphaned }.count
+            let trustedCount = entries.filter { $0.isUserTrusted }.count
             DispatchQueue.main.async {
                 self.launchAgents = entries
                 self.isLoadingAgents = false
@@ -4785,6 +4745,7 @@ final class UpdaterViewModel: ObservableObject {
                     var parts = ["\(entries.count) third-party item(s)"]
                     if suspectCount > 0 { parts.append("\(suspectCount) suspect") }
                     if reviewCount > 0 { parts.append("\(reviewCount) to review") }
+                    if trustedCount > 0 { parts.append("\(trustedCount) trusted") }
                     parts.append("\(orphanCount) orphaned")
                     self.agentsStatusNote = parts.joined(separator: " · ") + "."
                 }
@@ -6445,26 +6406,20 @@ final class UpdaterViewModel: ObservableObject {
                 }
             }
 
-            // 5. Check Private GitHub Releases for Xguard.app binary update
+            // 5. Check Public GitHub Releases for Xguard.app binary update (zero token required)
             let repo = self.currentSelfUpdateRepo()
-            let ghToken = self.loadGitHubToken()
-            var ghHeaders: [String: String] = [
+            let ghHeaders: [String: String] = [
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28"
             ]
-            if let tok = ghToken {
-                ghHeaders["Authorization"] = "Bearer " + tok
-            }
             let gh = self.fetchJSONSync(urlString: "https://api.github.com/repos/\(repo)/releases/latest", headers: ghHeaders, timeout: 15)
             var foundReleaseVer: String? = nil
             var foundReleaseDownloadUrl: String? = nil
             var foundReleaseShaUrl: String? = nil
-            var foundReleaseShaUseAuth = false
             var foundReleaseIsPkg = false
-            var usePrivateAssetAuth = false
-            var foundReleasePage: String = "https://github.com/\(repo)/actions"
+            var foundReleasePage: String = "https://github.com/\(repo)/releases"
             var ghStatusNote = ""
-            var needsTokenSetup = false
+            var releaseCheckWarn = false
 
             if gh.status == 200, let data = gh.data,
                let rel = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -6472,32 +6427,27 @@ final class UpdaterViewModel: ObservableObject {
                 let cleanTag = DepItemCompare.splitVersion(tag).core
                 if let htmlUrl = rel["html_url"] as? String { foundReleasePage = htmlUrl }
                 if let assets = rel["assets"] as? [[String: Any]] {
-                    let pkgOrZipAsset =
+                    let pkgOrDmgOrZip =
                         assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal.pkg" })
                         ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".pkg") })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal.dmg" })
+                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".dmg") })
                         ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal-app.zip" })
-                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "sequoiaguard-universal-app.zip" })
                         ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".zip") })
-                    if let asset = pkgOrZipAsset {
-                        foundReleaseIsPkg = (asset["name"] as? String ?? "").lowercased().hasSuffix(".pkg")
-                        if ghToken != nil, let apiAssetUrl = asset["url"] as? String {
-                            foundReleaseDownloadUrl = apiAssetUrl
-                            usePrivateAssetAuth = true
-                        } else if let browserUrl = asset["browser_download_url"] as? String {
-                            foundReleaseDownloadUrl = browserUrl
+                    if let asset = pkgOrDmgOrZip {
+                        let assetName = (asset["name"] as? String ?? "").lowercased()
+                        foundReleaseIsPkg = assetName.hasSuffix(".pkg")
+                        foundReleaseDownloadUrl = asset["browser_download_url"] as? String
+                        let matchedShaName = assetName + ".sha256"
+                        if let exactSha = assets.first(where: { ($0["name"] as? String ?? "").lowercased() == matchedShaName }) {
+                            foundReleaseShaUrl = exactSha["browser_download_url"] as? String
                         }
                     }
-                    let shaAsset =
-                        assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal.pkg.sha256" })
-                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".pkg.sha256") })
-                        ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".sha256") })
-                    if let sAsset = shaAsset {
-                        if ghToken != nil, let apiShaUrl = sAsset["url"] as? String {
-                            foundReleaseShaUrl = apiShaUrl
-                            foundReleaseShaUseAuth = true
-                        } else if let browserShaUrl = sAsset["browser_download_url"] as? String {
-                            foundReleaseShaUrl = browserShaUrl
-                        }
+                    if foundReleaseShaUrl == nil {
+                        let fallbackSha =
+                            assets.first(where: { ($0["name"] as? String ?? "").lowercased() == "xguard-universal.pkg.sha256" })
+                            ?? assets.first(where: { ($0["name"] as? String ?? "").lowercased().hasSuffix(".sha256") })
+                        foundReleaseShaUrl = fallbackSha?["browser_download_url"] as? String
                     }
                 }
                 let shaBadge = foundReleaseShaUrl != nil ? " (SHA-256 pinned)" : ""
@@ -6508,20 +6458,13 @@ final class UpdaterViewModel: ObservableObject {
                     ghStatusNote = "v\(currentAppVer) is up to date (latest v\(cleanTag)\(shaBadge))"
                 }
             } else if gh.status == 0 {
+                releaseCheckWarn = true
                 ghStatusNote = "Network check failed (\(gh.error ?? "no response"))"
-            } else if gh.status == 401 || gh.status == 403 {
-                needsTokenSetup = true
-                ghStatusNote = "Private GitHub token rejected or expired (HTTP \(gh.status))"
-            } else if ghToken == nil {
-                needsTokenSetup = true
-                ghStatusNote = "Private repo — click this row (or About → Configure GitHub & Token…) to add a Read-only token"
             } else {
-                needsTokenSetup = true
-                let apiMsg = (gh.data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["message"] as? String) ?? "Not Found"
-                ghStatusNote = "HTTP \(gh.status) (\(apiMsg)) — ensure token has Contents: Read-only"
+                ghStatusNote = "No public GitHub release published yet for \(repo) (checked releases/latest)"
             }
             report.append("• Xguard Release (\(repo)): " + ghStatusNote)
-            rows.append(SelfUpdateAuditRow(label: "Xguard Release (\(repo))", detail: ghStatusNote, isWarning: needsTokenSetup || gh.status == 0))
+            rows.append(SelfUpdateAuditRow(label: "Xguard Release (\(repo))", detail: ghStatusNote, isWarning: releaseCheckWarn))
 
             let fullReport = report.joined(separator: "\n")
             let df = DateFormatter()
@@ -6536,11 +6479,8 @@ final class UpdaterViewModel: ObservableObject {
                 self.pendingReleaseVer = foundReleaseVer
                 self.pendingReleaseUrl = foundReleaseDownloadUrl
                 self.pendingReleaseShaUrl = foundReleaseShaUrl
-                self.pendingReleaseShaUseAuth = foundReleaseShaUseAuth
                 self.pendingReleaseIsPkg = foundReleaseIsPkg
-                self.pendingReleaseUseAuth = usePrivateAssetAuth
                 self.pendingReleasePage = foundReleasePage
-                self.pendingNeedsToken = needsTokenSetup
                 self.logOutput += "\n[Xguard Self-Update & CVE Audit]\n" + fullReport + "\n"
                 self.statusMessage = foundReleaseVer != nil
                     ? "Xguard v\(foundReleaseVer!) update available!"
@@ -7432,12 +7372,28 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var filterPillsStrip: some View {
+        let hasUpdatableApps = vm.items.contains(where: { vm.canAutoUpdate($0) })
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(AppFilterMode.allCases) { mode in
                     filterPillButton(mode)
                 }
                 sortModeButton
+                if hasUpdatableApps {
+                    Button {
+                        vm.previewDryRunUpdates()
+                    } label: {
+                        Label(vm.isPreparingDryRun ? "Previewing..." : "Dry-Run", systemImage: "checklist")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .foregroundStyle(vm.isNightMode ? Color.white.opacity(0.86) : Color.primary.opacity(0.84))
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(vm.isNightMode ? Color.white.opacity(0.08) : Color.black.opacity(0.06)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isScanning || vm.isUpdating || vm.isPreparingDryRun)
+                    .help("Preview exact stable URLs, sizes, CLI commands & Team ID pins before downloading")
+                }
             }
         }
     }
@@ -7944,23 +7900,24 @@ struct DashboardView: View {
                                 Spacer()
                                 if isReleaseRow {
                                     HStack(spacing: 4) {
-                                        Text(row.isWarning ? "Configure Token…" : "GitHub Settings")
+                                        Text("Releases")
                                             .font(.caption2.weight(.semibold))
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 9, weight: .bold))
+                                        Image(systemName: "arrow.up.right.square")
+                                            .font(.system(size: 10, weight: .bold))
                                     }
-                                    .foregroundStyle(row.isWarning ? Color.orange : Color.secondary)
+                                    .foregroundStyle(.secondary)
                                 }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                if isReleaseRow {
-                                    (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
+                                if isReleaseRow,
+                                   let u = URL(string: vm.pendingReleasePage.isEmpty ? "https://github.com/\(vm.currentSelfUpdateRepo())/releases" : vm.pendingReleasePage) {
+                                    NSWorkspace.shared.open(u)
                                 }
                             }
-                            .help(isReleaseRow ? "Click to configure GitHub repository & Read-only token" : "")
+                            .help(isReleaseRow ? "Open public GitHub Releases page in browser" : "")
                             if idx < vm.selfUpdateRows.count - 1 {
                                 Rectangle().fill(dividerColor.opacity(0.65)).frame(height: 1)
                             }
@@ -8453,7 +8410,9 @@ struct DashboardView: View {
 
                             Toggle("", isOn: Binding(
                                 get: { entry.isEnabled },
-                                set: { vm.toggleStartupApp(entry, enabled: $0) }
+                                set: { newVal in
+                                    confirmToggleStartupApp(entry, enabled: newVal)
+                                }
                             ))
                             .labelsHidden()
                             .toggleStyle(.switch)
@@ -8482,6 +8441,22 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+    }
+
+    private func confirmToggleStartupApp(_ entry: StartupAppItem, enabled: Bool) {
+        let confirm = NSAlert()
+        confirm.alertStyle = .warning
+        confirm.messageText = enabled
+            ? "Enable '\(entry.name)' at Login?"
+            : "Disable '\(entry.name)' at Login?"
+        confirm.informativeText = enabled
+            ? "Target: \(entry.subtitle)\n\nImpact: \(entry.name) will start automatically each time you log into this Mac."
+            : "Target: \(entry.subtitle)\n\nImpact: Prevents \(entry.name) from launching automatically at login. Companion menu bar tools or sync services for this app will not start until opened manually."
+        confirm.addButton(withTitle: enabled ? "Enable at Login" : "Disable at Login")
+        confirm.addButton(withTitle: "Cancel")
+        if confirm.runModal() == .alertFirstButtonReturn {
+            vm.toggleStartupApp(entry, enabled: enabled)
+        }
     }
 
     @ViewBuilder
@@ -8872,13 +8847,13 @@ struct DashboardView: View {
                     }
 
                     Button {
-                        vm.applyPowerChanges()
+                        confirmApplyPowerChanges()
                     } label: {
                         Label(vm.isApplyingPower ? "Applying..." : "Apply Power Changes", systemImage: "checkmark.shield.fill")
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: vm.hasPendingPowerChanges ? .lightBlue : .neutralGrey, isNightMode: vm.isNightMode))
                     .disabled(!vm.hasPendingPowerChanges || vm.isApplyingPower)
-                    .help("Apply all pending Battery & AC pmset changes in a single admin prompt")
+                    .help("Review pending Battery & AC pmset changes and apply with a single admin prompt")
                 }
 
                 if let note = vm.powerStatusNote, !note.isEmpty {
@@ -9186,6 +9161,58 @@ struct DashboardView: View {
         }
     }
 
+    private func describePendingProfileDiff(label: String, draft: PmsetProfileSettings, original: PmsetProfileSettings, isBattery: Bool) -> [String] {
+        var lines: [String] = []
+        if draft.supportsPowerMode && draft.powerModeValue != original.powerModeValue {
+            let modeLabel: (Int) -> String = { v in v == 1 ? "Low Power" : (v == 2 ? "High Power" : "Automatic") }
+            lines.append("• \(label) — Energy Mode: \(modeLabel(original.powerModeValue)) → \(modeLabel(draft.powerModeValue))")
+        } else if draft.supportsLowPowerMode && draft.lowPowerMode != original.lowPowerMode {
+            lines.append("• \(label) — Low Power Mode: \(original.lowPowerMode ? "ON" : "OFF") → \(draft.lowPowerMode ? "ON" : "OFF")")
+        }
+        if draft.displaySleep != original.displaySleep {
+            lines.append("• \(label) — Turn Display Off: \(formatSleepOptionLabel(original.displaySleep)) → \(formatSleepOptionLabel(draft.displaySleep))")
+        }
+        if draft.systemSleep != original.systemSleep {
+            lines.append("• \(label) — System Sleep: \(formatSleepOptionLabel(original.systemSleep)) → \(formatSleepOptionLabel(draft.systemSleep))")
+        }
+        if draft.diskSleep != original.diskSleep {
+            lines.append("• \(label) — Disk Sleep: \(formatSleepOptionLabel(original.diskSleep)) → \(formatSleepOptionLabel(draft.diskSleep))")
+        }
+        if isBattery && draft.supportsLessBright && draft.dimDisplayOnBattery != original.dimDisplayOnBattery {
+            lines.append("• \(label) — Dim Display on Battery: \(original.dimDisplayOnBattery ? "ON" : "OFF") → \(draft.dimDisplayOnBattery ? "ON" : "OFF")")
+        }
+        if draft.wakeForNetwork != original.wakeForNetwork {
+            lines.append("• \(label) — Wake for Network Access: \(original.wakeForNetwork ? "ON" : "OFF") → \(draft.wakeForNetwork ? "ON" : "OFF")")
+        }
+        if draft.supportsPowerNap && draft.powerNap != original.powerNap {
+            lines.append("• \(label) — Power Nap: \(original.powerNap ? "ON" : "OFF") → \(draft.powerNap ? "ON" : "OFF")")
+        }
+        if draft.supportsGpuSwitch && draft.gpuSwitch != original.gpuSwitch {
+            lines.append("• \(label) — Graphics Switching: \(original.gpuSwitch) → \(draft.gpuSwitch)")
+        }
+        return lines
+    }
+
+    private func confirmApplyPowerChanges() {
+        guard let report = vm.powerReport, vm.hasPendingPowerChanges else { return }
+        var changes: [String] = []
+        if report.hasBattery {
+            changes.append(contentsOf: describePendingProfileDiff(label: "On Battery", draft: vm.draftBatteryProfile, original: report.batteryProfile, isBattery: true))
+        }
+        changes.append(contentsOf: describePendingProfileDiff(label: "On Power Adapter", draft: vm.draftAcProfile, original: report.acProfile, isBattery: false))
+        let summary = changes.isEmpty ? "Apply modified macOS pmset profile." : changes.joined(separator: "\n")
+
+        let confirm = NSAlert()
+        confirm.alertStyle = .warning
+        confirm.messageText = "Apply macOS Power & Sleep Settings?"
+        confirm.informativeText = "The following system power settings (pmset) will be modified on this Mac:\n\n\(summary)\n\nImpact: Changes sleep, display, wake, and energy behavior immediately across macOS. macOS will ask once for your administrator password."
+        confirm.addButton(withTitle: "Apply Settings")
+        confirm.addButton(withTitle: "Cancel")
+        if confirm.runModal() == .alertFirstButtonReturn {
+            vm.applyPowerChanges()
+        }
+    }
+
     @ViewBuilder
     private func myMacCubeFace(width: CGFloat) -> some View {
         let splitColumns = (width >= 860)
@@ -9359,15 +9386,10 @@ struct DashboardView: View {
                     .padding(.vertical, 2)
 
                     CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
-                        Button("Repository: \(vm.currentSelfUpdateRepo())") {
-                            if let u = URL(string: repoUrl) { NSWorkspace.shared.open(u) }
+                        Button("GitHub Releases: \(vm.currentSelfUpdateRepo())") {
+                            if let u = URL(string: repoUrl + "/releases") { NSWorkspace.shared.open(u) }
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
-
-                        Button("Configure GitHub & Token…") {
-                            (NSApp.delegate as? AppDelegate)?.configureSelfUpdateRepo()
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
                     }
                     .padding(.top, 4)
 
@@ -9381,8 +9403,8 @@ struct DashboardView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("• Zero Telemetry & Local Only: Xguard runs 100% locally with no analytics, tracking, or author servers. Logs, backups, Team IDs, and AES-256-GCM GitHub tokens stay strictly on your Mac.")
-                            Text("• Direct Provider Connections & Consent: To perform update checks and CVE audits, your Mac connects directly to Apple (gdmf.apple.com), Homebrew (formulae.brew.sh), app vendor feeds, GitHub Releases (api.github.com), and OSV.dev (api.osv.dev for public global npm package names/versions when npm is present). By using Xguard, you understand and consent to these technical requests.")
+                            Text("• Zero Telemetry & Local Only: Xguard runs 100% locally with no analytics, tracking, passwords, or private tokens. Logs, backups, Team IDs, and your Trusted Agents list stay strictly on your Mac.")
+                            Text("• Direct Provider Connections & Consent: To perform update checks and CVE audits, your Mac connects directly to Apple (gdmf.apple.com), Homebrew (formulae.brew.sh), app vendor feeds, public GitHub Releases (api.github.com), and OSV.dev (api.osv.dev for public global npm package names/versions when npm is present). By using Xguard, you understand and consent to these technical requests.")
                         }
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -9481,9 +9503,9 @@ struct DashboardView: View {
     private func confirmDeleteAllSnapshots(count: Int) {
         let confirm = NSAlert()
         confirm.alertStyle = .warning
-        confirm.messageText = "Delete \(count) APFS Local Snapshot(s)?"
-        confirm.informativeText = "This deletes all non-sealed local Time Machine and APFS snapshots on your Mac to free purgeable space (sealed macOS system boot snapshots remain untouched)."
-        confirm.addButton(withTitle: "Delete All")
+        confirm.messageText = "Delete All \(count) APFS Local Snapshot(s)?"
+        confirm.informativeText = "Action: Permanently removes all \(count) non-sealed local Time Machine and APFS snapshots via tmutil/diskutil.\n\nImpact: Purgeable disk space will be reclaimed, and local snapshot rollback points before this moment will no longer be recoverable. Sealed macOS system boot snapshots stay untouched."
+        confirm.addButton(withTitle: "Delete All Snapshots")
         confirm.addButton(withTitle: "Cancel")
         if confirm.runModal() == .alertFirstButtonReturn {
             vm.deleteAllApfsSnapshots()
@@ -9493,9 +9515,9 @@ struct DashboardView: View {
     private func confirmDeleteSnapshot(_ snap: ApfsSnapshotItem) {
         let confirm = NSAlert()
         confirm.alertStyle = .warning
-        confirm.messageText = "Delete APFS Snapshot?"
-        confirm.informativeText = "Delete \(snap.name) from \(snap.diskId ?? snap.volume)?"
-        confirm.addButton(withTitle: "Delete")
+        confirm.messageText = "Delete APFS Local Snapshot?"
+        confirm.informativeText = "Snapshot: \(snap.name)\nVolume: \(snap.diskId ?? snap.volume) (\(snap.dateLabel))\n\nImpact: Permanently removes this local rollback snapshot to free purgeable space. Files backed up exclusively inside this local APFS snapshot cannot be restored from it afterward."
+        confirm.addButton(withTitle: "Delete Snapshot")
         confirm.addButton(withTitle: "Cancel")
         if confirm.runModal() == .alertFirstButtonReturn {
             vm.deleteApfsSnapshot(snap)
@@ -9546,10 +9568,10 @@ struct DashboardView: View {
 
     private func confirmRestoreBackup(_ backup: BackupBundleItem) {
         let confirm = NSAlert()
-        confirm.alertStyle = .informational
+        confirm.alertStyle = .warning
         confirm.messageText = "Restore \(backup.appDisplayName) v\(backup.versionLabel)?"
-        confirm.informativeText = "This rolls back \(backup.targetRestorePath) to the saved backup from \(backup.dateLabel) (zero password prompts if user-owned)."
-        confirm.addButton(withTitle: "Restore Backup")
+        confirm.informativeText = "Target: \(backup.targetRestorePath)\nSaved on: \(backup.dateLabel) (\(backup.sizeLabel))\n\nImpact: Replaces the current application version in /Applications with this older saved copy (zero password prompts if user-owned)."
+        confirm.addButton(withTitle: "Restore Previous Version")
         confirm.addButton(withTitle: "Cancel")
         if confirm.runModal() == .alertFirstButtonReturn {
             vm.restoreBackup(backup)
@@ -9559,9 +9581,9 @@ struct DashboardView: View {
     private func confirmDeleteBackup(_ backup: BackupBundleItem) {
         let confirm = NSAlert()
         confirm.alertStyle = .warning
-        confirm.messageText = "Delete Backup?"
-        confirm.informativeText = "Permanently remove saved backup of \(backup.appDisplayName) v\(backup.versionLabel) (\(backup.sizeLabel))?"
-        confirm.addButton(withTitle: "Delete")
+        confirm.messageText = "Delete App Backup?"
+        confirm.informativeText = "Backup: \(backup.appDisplayName) v\(backup.versionLabel) (\(backup.sizeLabel))\n\nImpact: Permanently removes this saved rollback copy from disk. The installed app in /Applications is untouched, but 1-click rollback to this version will no longer be available."
+        confirm.addButton(withTitle: "Delete Backup")
         confirm.addButton(withTitle: "Cancel")
         if confirm.runModal() == .alertFirstButtonReturn {
             vm.deleteBackup(backup)
@@ -9572,8 +9594,8 @@ struct DashboardView: View {
         let confirm = NSAlert()
         confirm.alertStyle = .warning
         confirm.messageText = "Delete All \(count) App Backup(s)?"
-        confirm.informativeText = "This clears ~/.config/sequoiaguard/backups and frees reclaimed disk space. Installed apps in /Applications are untouched."
-        confirm.addButton(withTitle: "Clean All")
+        confirm.informativeText = "Action: Clears ~/.config/sequoiaguard/backups permanently.\n\nImpact: Frees reclaimed disk space immediately; installed apps in /Applications stay untouched, but previous versions cannot be rolled back afterward."
+        confirm.addButton(withTitle: "Clean All Backups")
         confirm.addButton(withTitle: "Cancel")
         if confirm.runModal() == .alertFirstButtonReturn {
             vm.deleteAllBackups()
@@ -9904,12 +9926,52 @@ struct DashboardView: View {
     private func confirmDeleteLaunchAgent(_ agent: LaunchAgentEntry) {
         let confirm = NSAlert()
         confirm.alertStyle = .warning
-        confirm.messageText = "Remove Background Plist?"
-        confirm.informativeText = "Boot out and remove \(agent.plistPath)?\n\nClassification: \(agent.riskLevel.rawValue) — \(agent.riskReason)"
-        confirm.addButton(withTitle: "Remove Plist")
+        confirm.messageText = "Permanently Remove Background Agent?"
+        confirm.informativeText = "Agent: \(agent.label) (\(agent.scope))\nPlist: \(agent.plistPath)\nExecutable: \(agent.programPath ?? "None declared")\nClassification: \(agent.riskLevel.rawValue) — \(agent.riskReason)\n\nImpact: Unloads the service via launchctl and permanently deletes its .plist file. Background features for this vendor app will stop running until reinstalled.\(agent.requiresAdmin ? " macOS will ask for your administrator password." : "")"
+        confirm.addButton(withTitle: "Delete Agent Plist")
         confirm.addButton(withTitle: "Cancel")
         if confirm.runModal() == .alertFirstButtonReturn {
             vm.deleteLaunchAgent(agent)
+        }
+    }
+
+    private func confirmToggleLaunchAgent(_ agent: LaunchAgentEntry) {
+        let pausing = agent.isEnabled
+        let confirm = NSAlert()
+        confirm.alertStyle = .warning
+        confirm.messageText = pausing
+            ? "Pause Background Agent '\(agent.label)'?"
+            : "Re-enable Background Agent '\(agent.label)'?"
+        confirm.informativeText = pausing
+            ? "Scope: \(agent.scope)\nExecutable: \(agent.programPath ?? agent.plistPath)\n\nImpact: Disables and unloads this service via launchctl. Companion features (such as cloud drive sync, VPN, or hardware helpers) will stop until you click Enable.\(agent.requiresAdmin ? " macOS will ask for your administrator password." : "")"
+            : "Scope: \(agent.scope)\nExecutable: \(agent.programPath ?? agent.plistPath)\n\nImpact: Re-enables and starts this background service via launchctl.\(agent.requiresAdmin ? " macOS will ask for your administrator password." : "")"
+        confirm.addButton(withTitle: pausing ? "Pause Agent" : "Enable Agent")
+        confirm.addButton(withTitle: "Cancel")
+        if confirm.runModal() == .alertFirstButtonReturn {
+            vm.toggleLaunchAgent(agent)
+        }
+    }
+
+    private func confirmTrustLaunchAgent(_ agent: LaunchAgentEntry) {
+        let confirm = NSAlert()
+        confirm.alertStyle = agent.isUserTrusted ? .informational : .warning
+        if agent.isUserTrusted {
+            confirm.messageText = "Remove '\(agent.label)' from Trusted List?"
+            confirm.informativeText = "Executable: \(agent.programPath ?? agent.plistPath)\n\nImpact: Xguard will re-evaluate this agent's path and Apple Team ID normally on refresh."
+            confirm.addButton(withTitle: "Remove Trust")
+        } else {
+            let teamDisplay = agent.teamIdentifier ?? "None / Ad-hoc"
+            confirm.messageText = "Trust Background Agent '\(agent.label)'?"
+            confirm.informativeText = "Plist: \(agent.plistPath)\nExecutable: \(agent.programPath ?? "Unknown")\nSigning Team ID: \(teamDisplay)\nCurrent Flag: \(agent.riskReason)\n\nImpact: Moves this agent into your Trusted Agents list (green TRUSTED badge) so it no longer triggers warnings. Xguard will still automatically re-flag it if the executable disappears or changes."
+            confirm.addButton(withTitle: "Add to Trusted List")
+        }
+        confirm.addButton(withTitle: "Cancel")
+        if confirm.runModal() == .alertFirstButtonReturn {
+            if agent.isUserTrusted {
+                vm.untrustLaunchAgent(agent)
+            } else {
+                vm.trustLaunchAgent(agent)
+            }
         }
     }
 
@@ -9947,6 +10009,7 @@ struct DashboardView: View {
         case .all: return vm.launchAgents.count
         case .attention: return vm.launchAgents.filter { $0.riskLevel == .suspicious || $0.riskLevel == .review }.count
         case .orphaned: return vm.launchAgents.filter { $0.isOrphaned }.count
+        case .trusted: return vm.launchAgents.filter { $0.isUserTrusted }.count
         case .active: return vm.launchAgents.filter { $0.isEnabled }.count
         }
     }
@@ -9956,6 +10019,7 @@ struct DashboardView: View {
         case .all: return vm.launchAgents
         case .attention: return vm.launchAgents.filter { $0.riskLevel == .suspicious || $0.riskLevel == .review }
         case .orphaned: return vm.launchAgents.filter { $0.isOrphaned }
+        case .trusted: return vm.launchAgents.filter { $0.isUserTrusted }
         case .active: return vm.launchAgents.filter { $0.isEnabled }
         }
     }
@@ -9968,6 +10032,7 @@ struct DashboardView: View {
             case .review: return .orange
             case .orphaned: return .orange
             case .xguard: return Color.accentColor
+            case .trusted: return agent.isEnabled ? .green : .secondary
             case .verified: return agent.isEnabled ? .green : .secondary
             }
         }()
@@ -10006,7 +10071,7 @@ struct DashboardView: View {
                 }
                 Text("\(agent.riskReason) · \(agent.scope)")
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(agent.riskLevel == .suspicious ? .red : ((agent.riskLevel == .review || agent.riskLevel == .orphaned) ? .orange : .secondary))
+                    .foregroundStyle(agent.riskLevel == .suspicious ? .red : ((agent.riskLevel == .review || agent.riskLevel == .orphaned) ? .orange : (agent.riskLevel == .trusted ? .green : .secondary)))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text(agent.programPath ?? agent.plistPath)
@@ -10024,8 +10089,19 @@ struct DashboardView: View {
             .help("Reveal \(agent.plistPath) in Finder")
 
             if !agent.isSelfXguard {
+                if !agent.isOrphaned && (agent.isUserTrusted || agent.riskLevel == .review || agent.riskLevel == .suspicious) {
+                    Button(agent.isUserTrusted ? "Untrust" : "Trust") {
+                        confirmTrustLaunchAgent(agent)
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: agent.isUserTrusted ? .neutralGrey : .lightGreen, isNightMode: vm.isNightMode))
+                    .disabled(vm.activeAgentId != nil)
+                    .help(agent.isUserTrusted
+                        ? "Remove \(agent.label) from your Trusted Agents allowlist"
+                        : "Validate and place \(agent.label) into your Trusted Agents allowlist")
+                }
+
                 Button(vm.activeAgentId == agent.id ? "Working..." : (agent.isEnabled ? "Pause" : "Enable")) {
-                    vm.toggleLaunchAgent(agent)
+                    confirmToggleLaunchAgent(agent)
                 }
                 .buttonStyle(SoftActionButtonStyle(tone: agent.isEnabled ? .neutralGrey : .lightGreen, isNightMode: vm.isNightMode))
                 .disabled(vm.activeAgentId != nil)
@@ -10427,17 +10503,6 @@ struct DashboardView: View {
                 ? "Power & Battery Control (Paused: \(vm.travelModePauseReason!)) — Click to open MacBook Power & Battery 3D panel"
                 : "Power & Battery Control — Open MacBook Power, Sleep, Health & Schedule Guard 3D panel")
 
-            if hasUpdatableApps {
-                Button {
-                    vm.previewDryRunUpdates()
-                } label: {
-                    Label(vm.isPreparingDryRun ? "Previewing..." : "Dry-Run", systemImage: "checklist")
-                }
-                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                .disabled(vm.isScanning || vm.isUpdating || vm.isPreparingDryRun)
-                .help("Preview exact stable URLs, sizes, CLI commands & Team ID pins before downloading")
-            }
-
             Button {
                 if vm.activeCubeFace != .main { vm.showCubeFace(.main) }
                 vm.updateAll()
@@ -10677,7 +10742,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(makeMenuItem("About Xguard", action: #selector(showAbout)))
         appMenu.addItem(makeMenuItem("Check for Xguard Updates & CVEs…", action: #selector(checkSelfUpdates), key: "u"))
         appMenu.addItem(makeMenuItem("Open Privacy & Security Settings…", action: #selector(openPrivacySecurity)))
-        appMenu.addItem(makeMenuItem("Configure Private GitHub Repo & Token…", action: #selector(configureSelfUpdateRepo)))
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(makeMenuItem("Open Dashboard", action: #selector(openDashboard)))
         appMenu.addItem(makeMenuItem("Find Apps…", action: #selector(focusAppSearch), key: "f"))
@@ -10824,62 +10888,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openDashboard()
         vm.showCubeFace(.updates)
         vm.checkSelfUpdatesAndSecurity()
-    }
-
-    @objc func configureSelfUpdateRepo() {
-        let hasToken = vm.hasGitHubToken()
-        let alert = NSAlert()
-        alert.messageText = "Private GitHub Self-Update Settings"
-        alert.informativeText = "Enter your private GitHub repo (owner/repo) and an optional Fine-Grained PAT scoped strictly to 'Contents: Read-only'. Encrypted with AES-256-GCM (0600 owner-only) so Xguard updates never trigger Keychain password prompts."
-
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 340, height: 84))
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 6
-
-        let repoLabel = NSTextField(labelWithString: "GitHub Repository (owner/repo):")
-        repoLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        let repoField = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 22))
-        repoField.stringValue = vm.currentSelfUpdateRepo()
-
-        let tokenLabel = NSTextField(labelWithString: "Private Read-Only GitHub Token (Encrypted Vault):")
-        tokenLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        let tokenField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 22))
-        tokenField.placeholderString = hasToken
-            ? "Saved encrypted locally (leave blank to keep existing)"
-            : "Paste github_pat_... (Contents: Read-only)"
-
-        stack.addArrangedSubview(repoLabel)
-        stack.addArrangedSubview(repoField)
-        stack.addArrangedSubview(tokenLabel)
-        stack.addArrangedSubview(tokenField)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        repoField.widthAnchor.constraint(equalToConstant: 340).isActive = true
-        tokenField.widthAnchor.constraint(equalToConstant: 340).isActive = true
-
-        alert.accessoryView = stack
-        alert.addButton(withTitle: "Save")
-        if hasToken {
-            alert.addButton(withTitle: "Clear Saved Token")
-        }
-        alert.addButton(withTitle: "Cancel")
-
-        let resp = alert.runModal()
-        if resp == .alertFirstButtonReturn {
-            vm.setSelfUpdateRepo(repoField.stringValue)
-            let enteredToken = tokenField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !enteredToken.isEmpty {
-                let ok = vm.saveGitHubToken(enteredToken)
-                vm.statusMessage = ok
-                    ? "Saved private GitHub repo & encrypted token."
-                    : "Repo saved, but encrypted token write failed."
-            } else {
-                vm.statusMessage = "Updated self-update repo to \(vm.currentSelfUpdateRepo())."
-            }
-        } else if hasToken && resp == .alertSecondButtonReturn {
-            vm.saveGitHubToken("")
-            vm.statusMessage = "Removed GitHub token from encrypted vault."
-        }
     }
 
     @objc private func toggleTheme() {
@@ -11942,6 +11950,20 @@ productbuild \
   --package "$WORK_DIR/Xguard-component.pkg" \
   "$OUT_PKG"
 
+# 5. Build Universal drag-and-drop .dmg image alongside the .pkg
+OUT_DMG="$HOME/Desktop/Xguard-Universal.dmg"
+DMG_STAGE="$WORK_DIR/dmg-stage"
+mkdir -p "$DMG_STAGE"
+ditto "$APP_DIR" "$DMG_STAGE/$APP_NAME.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+hdiutil create \
+  -volname "Xguard" \
+  -srcfolder "$DMG_STAGE" \
+  -ov \
+  -format UDZO \
+  "$OUT_DMG" >/dev/null
+
 echo ""
-echo "Built Universal installer package: $OUT_PKG"
-echo "Run Xguard-Universal.pkg to install /Applications/Xguard.app and configure scheduled LaunchAgent updates."
+echo "Built Universal macOS disk image (.dmg): $OUT_DMG"
+echo "Built Universal installer package (.pkg): $OUT_PKG"
+echo "Drag Xguard.app to /Applications from the .dmg, or run Xguard-Universal.pkg to also configure LaunchAgent updates."
