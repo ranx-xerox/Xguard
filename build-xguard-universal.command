@@ -13538,7 +13538,7 @@ import Foundation
 let outPath = CommandLine.arguments[1]
 let srcPath = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : ""
 let w = 680
-let h = 420
+let h = 490
 
 guard let rep = NSBitmapImageRep(
     bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
@@ -13551,7 +13551,7 @@ NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
 
 let rect = NSRect(x: 0, y: 0, width: w, height: h)
 if !srcPath.isEmpty, let bgImg = NSImage(contentsOfFile: srcPath) {
-    // Aspect-fill the 680x420 photo cleanly
+    // Aspect-fill 680x490 so there is zero white gap even behind Finder's title/tab bar
     let imgSz = bgImg.size
     let scale = max(CGFloat(w) / max(imgSz.width, 1), CGFloat(h) / max(imgSz.height, 1))
     let drawW = imgSz.width * scale
@@ -13566,56 +13566,48 @@ if !srcPath.isEmpty, let bgImg = NSImage(contentsOfFile: srcPath) {
     bgGrad?.draw(in: rect, angle: -35)
 }
 
-// Top subtle gradient scrim (leaves cat portrait untouched in center)
-let topScrim = NSGradient(starting: NSColor(calibratedWhite: 0.04, alpha: 0.68), ending: NSColor(calibratedWhite: 0.04, alpha: 0.0))
-topScrim?.draw(in: NSRect(x: 0, y: 332, width: w, height: 88), angle: -90)
-
-// Bottom subtle gradient scrim for doc row labels & Gatekeeper hint
-let botScrim = NSGradient(starting: NSColor(calibratedWhite: 0.04, alpha: 0.74), ending: NSColor(calibratedWhite: 0.04, alpha: 0.0))
-botScrim?.draw(in: NSRect(x: 0, y: 0, width: w, height: 122), angle: 90)
-
-// Soft radial halos behind left Xguard.app & right Applications icons/labels
-for cx in [CGFloat(116), CGFloat(564)] {
-    let haloRect = NSRect(x: cx - 78, y: 156, width: 156, height: 128)
-    let haloGrad = NSGradient(starting: NSColor(calibratedWhite: 0.04, alpha: 0.36), ending: NSColor(calibratedWhite: 0.04, alpha: 0.0))
-    haloGrad?.draw(in: NSBezierPath(ovalIn: haloRect), relativeCenterPosition: .zero)
-}
-
-// Compact translucent top pill with title + drag arrow (keeps cat face clear)
-let pillW: CGFloat = 452
-let pillH: CGFloat = 52
-let pillRect = NSRect(x: (CGFloat(w) - pillW) / 2.0, y: 356, width: pillW, height: pillH)
-let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 14, yRadius: 14)
-NSColor(calibratedRed: 0.06, green: 0.08, blue: 0.12, alpha: 0.56).setFill()
+// Compact translucent top pill placed BELOW Finder's 56px title/tab bar (Finder y=64..98 -> AppKit y=392..426)
+let pillW: CGFloat = 356
+let pillH: CGFloat = 32
+let pillRect = NSRect(x: (CGFloat(w) - pillW) / 2.0, y: 394, width: pillW, height: pillH)
+let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 12, yRadius: 12)
+NSColor(calibratedRed: 0.07, green: 0.09, blue: 0.13, alpha: 0.62).setFill()
 pillPath.fill()
-NSColor(calibratedWhite: 1.0, alpha: 0.20).setStroke()
+NSColor(calibratedWhite: 1.0, alpha: 0.24).setStroke()
 pillPath.lineWidth = 1.0
 pillPath.stroke()
 
-let titleAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 17, weight: .bold),
-    .foregroundColor: NSColor(calibratedWhite: 0.98, alpha: 1.0)
-]
-let titleStr = NSAttributedString(string: "Xguard — Universal macOS (14.0+)", attributes: titleAttrs)
-let titleSz = titleStr.size()
-titleStr.draw(at: NSPoint(x: (CGFloat(w) - titleSz.width) / 2.0, y: 384))
-
 let subAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-    .foregroundColor: NSColor(calibratedRed: 0.58, green: 0.82, blue: 1.0, alpha: 0.98)
+    .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+    .foregroundColor: NSColor(calibratedWhite: 0.97, alpha: 1.0)
 ]
-let subStr = NSAttributedString(string: "Drag Xguard.app   ⟶   Applications to install", attributes: subAttrs)
+let subStr = NSAttributedString(string: "Drag Xguard.app   ⟶   Applications", attributes: subAttrs)
 let subSz = subStr.size()
-subStr.draw(at: NSPoint(x: (CGFloat(w) - subSz.width) / 2.0, y: 363))
+subStr.draw(at: NSPoint(x: (CGFloat(w) - subSz.width) / 2.0, y: 403))
 
-// Bottom Gatekeeper tip
-let tipAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
-    .foregroundColor: NSColor(calibratedWhite: 0.88, alpha: 0.95)
-]
-let tipStr = NSAttributedString(string: "First launch blocked? System Settings → Privacy & Security → Open Anyway", attributes: tipAttrs)
-let tipSz = tipStr.size()
-tipStr.draw(at: NSPoint(x: (CGFloat(w) - tipSz.width) / 2.0, y: 12))
+// Neutral mid-grey frosted capsules behind filename labels so Finder text is readable in BOTH Light Mode (black text) and Dark Mode (white text)
+let labelFill = NSColor(calibratedRed: 0.50, green: 0.53, blue: 0.58, alpha: 0.80)
+let labelStroke = NSColor(calibratedWhite: 1.0, alpha: 0.28)
+
+// Under Xguard.app (Finder 116,188 -> label Finder y~232..256 -> AppKit y~234..258) & Applications (564,188)
+for cx in [CGFloat(116), CGFloat(564)] {
+    let capRect = NSRect(x: cx - 54, y: 234, width: 108, height: 24)
+    let capPath = NSBezierPath(roundedRect: capRect, xRadius: 8, yRadius: 8)
+    labelFill.setFill()
+    capPath.fill()
+    labelStroke.setStroke()
+    capPath.lineWidth = 0.8
+    capPath.stroke()
+}
+
+// Unified frosted bar behind the bottom 3 document filenames (Finder y~384..422 -> AppKit y~68..106)
+let docBarRect = NSRect(x: 92, y: 68, width: 496, height: 38)
+let docBarPath = NSBezierPath(roundedRect: docBarRect, xRadius: 10, yRadius: 10)
+labelFill.setFill()
+docBarPath.fill()
+labelStroke.setStroke()
+docBarPath.lineWidth = 0.8
+docBarPath.stroke()
 
 NSGraphicsContext.restoreGraphicsState()
 if let png = rep.representation(using: .png, properties: [:]) {
@@ -13648,16 +13640,20 @@ on run argv
       set current view of container window to icon view
       set toolbar visible of container window to false
       set statusbar visible of container window to false
-      set the bounds of container window to {160, 120, 840, 568}
+      try
+        set pathbar visible of container window to false
+        set sidebar width of container window to 0
+      end try
+      set the bounds of container window to {160, 100, 840, 580}
       set viewOptions to the icon view options of container window
       set arrangement of viewOptions to not arranged
-      set icon size of viewOptions to 88
+      set icon size of viewOptions to 84
       set text size of viewOptions to 12
       try
         set background picture of viewOptions to file ".background:background.png"
       end try
-      set position of item "Xguard.app" of container window to {116, 185}
-      set position of item "Applications" of container window to {564, 185}
+      set position of item "Xguard.app" of container window to {116, 188}
+      set position of item "Applications" of container window to {564, 188}
       try
         set position of item "How to Install.txt" of container window to {165, 342}
         set position of item "README.md" of container window to {340, 342}
