@@ -25,6 +25,10 @@ on:
       - "AppIcon.icns"
       - "AppIcon.png"
       - "icon.png"
+      - "dmg-background.png"
+      - "README.md"
+      - "LICENSE"
+      - "How to Install.txt"
       - ".github/workflows/build-macos-pkg.yml"
 
 concurrency:
