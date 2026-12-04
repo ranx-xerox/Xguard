@@ -1,6 +1,6 @@
 # Save as: .github/workflows/build-macos-pkg.yml in ranx-xerox/Xguard
 # Place build-xguard-universal.command in your repo root (chmod +x)
-name: Build Xguard Universal macOS PKG
+name: Build Xguard Universal macOS DMG & PKG
 
 on:
   workflow_dispatch:
@@ -51,28 +51,37 @@ jobs:
           echo "BUILD_VERSION=$RAW_VER" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=v$RAW_VER" >> "$GITHUB_ENV"
 
-      - name: Build Xguard Universal .pkg (arm64 + x86_64)
+      - name: Build Xguard Universal .dmg & .pkg (arm64 + x86_64)
         env:
           SEQUOIA_BUILD_VERSION: ${{ env.BUILD_VERSION }}
           SEQUOIA_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           chmod +x ./build-xguard-universal.command
           zsh ./build-xguard-universal.command
-          ls -lh "$HOME/Desktop/Xguard-Universal.pkg"
+          ls -lh "$HOME/Desktop/Xguard-Universal.dmg" "$HOME/Desktop/Xguard-Universal.pkg"
           mkdir -p dist-artifacts
+          cp "$HOME/Desktop/Xguard-Universal.dmg" dist-artifacts/
           cp "$HOME/Desktop/Xguard-Universal.pkg" dist-artifacts/
+          shasum -a 256 dist-artifacts/Xguard-Universal.dmg | awk '{print $1}' > dist-artifacts/Xguard-Universal.dmg.sha256
           shasum -a 256 dist-artifacts/Xguard-Universal.pkg | awk '{print $1}' > dist-artifacts/Xguard-Universal.pkg.sha256
+          cat dist-artifacts/Xguard-Universal.dmg.sha256
           cat dist-artifacts/Xguard-Universal.pkg.sha256
 
       - name: Verify Universal Mach-O architectures (arm64 + x86_64)
         run: |
           pkgutil --expand-full dist-artifacts/Xguard-Universal.pkg /tmp/pkg-check
           ARCHS=$(lipo -archs /tmp/pkg-check/Xguard-component.pkg/Payload/Applications/Xguard.app/Contents/MacOS/Xguard)
-          echo "Verified architectures: $ARCHS"
+          echo "Verified .pkg architectures: $ARCHS"
           echo "$ARCHS" | grep -qw "arm64"
           echo "$ARCHS" | grep -qw "x86_64"
+          MNT=$(hdiutil attach -nobrowse -readonly dist-artifacts/Xguard-Universal.dmg | awk '/\/Volumes\//{print substr($0, index($0, $3))}' | head -n 1)
+          DMG_ARCHS=$(lipo -archs "$MNT/Xguard.app/Contents/MacOS/Xguard")
+          hdiutil detach "$MNT" -quiet || true
+          echo "Verified .dmg architectures: $DMG_ARCHS"
+          echo "$DMG_ARCHS" | grep -qw "arm64"
+          echo "$DMG_ARCHS" | grep -qw "x86_64"
 
-      - name: Upload Xguard-Universal.pkg & SHA-256 Artifact
+      - name: Upload Xguard-Universal DMG, PKG & SHA-256 Artifacts
         uses: actions/upload-artifact@v6
         with:
           name: Xguard-Universal-macOS
@@ -85,7 +94,19 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
         run: |
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg dist-artifacts/Xguard-Universal.pkg.sha256 --clobber
+            gh release upload "$RELEASE_TAG" \
+              dist-artifacts/Xguard-Universal.dmg \
+              dist-artifacts/Xguard-Universal.dmg.sha256 \
+              dist-artifacts/Xguard-Universal.pkg \
+              dist-artifacts/Xguard-Universal.pkg.sha256 \
+              --clobber
           else
-            gh release create "$RELEASE_TAG" dist-artifacts/Xguard-Universal.pkg dist-artifacts/Xguard-Universal.pkg.sha256 --target "$TARGET_SHA" --title "Xguard $RELEASE_TAG" --notes "Universal (arm64 + x86_64) macOS build #${{ github.run_number }} (SHA-256 pinned)."
+            gh release create "$RELEASE_TAG" \
+              dist-artifacts/Xguard-Universal.dmg \
+              dist-artifacts/Xguard-Universal.dmg.sha256 \
+              dist-artifacts/Xguard-Universal.pkg \
+              dist-artifacts/Xguard-Universal.pkg.sha256 \
+              --target "$TARGET_SHA" \
+              --title "Xguard $RELEASE_TAG" \
+              --notes "Universal (arm64 + x86_64, macOS 14.0+) DMG + PKG build #${{ github.run_number }} (SHA-256 pinned)."
           fi
