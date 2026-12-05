@@ -6497,6 +6497,7 @@ enum SoftButtonTone {
     case lightOrange
     case neutralGrey
     case contrastGrey
+    case terminalDark
 }
 
 struct SoftActionButtonStyle: ButtonStyle {
@@ -6564,6 +6565,18 @@ struct SoftActionButtonStyle: ButtonStyle {
                 Color(red: 0.84, green: 0.86, blue: 0.90),
                 Color(red: 0.93, green: 0.95, blue: 0.98),
                 Color(red: 0.11, green: 0.12, blue: 0.15)
+            )
+        case (.terminalDark, false):
+            return (
+                Color(red: 0.11, green: 0.12, blue: 0.14),
+                Color(red: 0.60, green: 0.63, blue: 0.68),
+                Color(red: 0.96, green: 0.97, blue: 0.99)
+            )
+        case (.terminalDark, true):
+            return (
+                Color(red: 0.09, green: 0.10, blue: 0.12),
+                Color(red: 0.52, green: 0.55, blue: 0.61),
+                Color(red: 0.96, green: 0.97, blue: 0.99)
             )
         }
     }
@@ -7769,7 +7782,7 @@ struct DashboardView: View {
                 Text("1. Save your Xguard-Golden-Profile-*.json safely (iCloud Drive, USB, or email) via Export Profile….")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("2. On a fresh macOS install or after reinstalling Xguard, open My Mac → click Import & Restore… and select that JSON file.")
+                Text("2. On a fresh macOS install or after reinstalling Xguard, open Backups → click Import & Restore… and select that JSON file.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("3. Confirm to immediately restore your Pinned Apps, verified Apple Team ID pins, Travel Mode, Quiet Hours & Backup retention without touching installed apps.")
@@ -7804,7 +7817,7 @@ struct DashboardView: View {
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Update Xguard & Security Audit")
+                        Text("Update Xguard")
                             .font(.headline)
                         Text(vm.selfUpdateCheckedAt.map { "Installed v\(appVer) · Last checked \($0)" } ?? "Installed v\(appVer)")
                             .font(.caption)
@@ -7843,14 +7856,6 @@ struct DashboardView: View {
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
                     .help("Allow Xguard in Privacy & Security → App Management to unlock 0-prompt updates & rollback")
-
-                    Button {
-                        vm.showCubeFace(.audit)
-                    } label: {
-                        Label("Audit", systemImage: "doc.text.magnifyingglass")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
-                    .help("Rotate to Security Audit Export (JSON / CSV)")
                 }
 
                 if vm.isCheckingSelfUpdate && vm.selfUpdateRows.isEmpty {
@@ -7965,8 +7970,34 @@ struct DashboardView: View {
         }
     }
 
+    private func openSystemSettingsUrls(_ candidates: [String]) {
+        for raw in candidates {
+            if let u = URL(string: raw), NSWorkspace.shared.open(u) {
+                return
+            }
+        }
+    }
+
+    private func openAppleTerminal() {
+        let candidates = [
+            "/System/Applications/Utilities/Terminal.app",
+            "/Applications/Utilities/Terminal.app"
+        ]
+        if let path = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, _ in }
+            return
+        }
+        if let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: appUrl, configuration: cfg) { _, _ in }
+        }
+    }
+
     @ViewBuilder
-    private func auditPostureTile(title: String, isActive: Bool?, detail: String, settingsUrl: String? = nil) -> some View {
+    private func auditPostureTile(title: String, isActive: Bool?, detail: String, settingsUrls: [String] = []) -> some View {
         let dotColor: Color = {
             guard let ok = isActive else { return Color.secondary.opacity(0.45) }
             return ok ? Color.green : Color.orange
@@ -8002,9 +8033,9 @@ struct DashboardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
-            if let urlStr = settingsUrl, isActive == false {
+            if !settingsUrls.isEmpty && isActive == false {
                 Button("Open…") {
-                    if let u = URL(string: urlStr) { NSWorkspace.shared.open(u) }
+                    openSystemSettingsUrls(settingsUrls)
                 }
                 .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
             }
@@ -8022,13 +8053,89 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
-    private func auditCubeFace(width: CGFloat) -> some View {
+    private var exportComplianceSnapshotCard: some View {
         let exportTitle: String = {
             if auditExportJSON && auditExportCSV { return "Export JSON + CSV…" }
             if auditExportJSON { return "Export JSON…" }
             if auditExportCSV { return "Export CSV…" }
             return "Select a Format"
         }()
+        let activeAgentsCount = vm.launchAgents.filter { $0.isEnabled }.count
+
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .foregroundStyle(Color.accentColor)
+                Text("Export Compliance Snapshot")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+            }
+
+            Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+
+            Toggle(isOn: $auditExportJSON) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("JSON Report (.json)")
+                        .font(.subheadline.weight(.medium))
+                    Text("Structured snapshot: 7 macOS posture probes, Time Machine, active agents, pinned Team IDs & app inventory.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Divider()
+
+            Toggle(isOn: $auditExportCSV) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("CSV Spreadsheet (.csv)")
+                        .font(.subheadline.weight(.medium))
+                    Text("Spreadsheet-ready rows for Numbers, Excel, or compliance tickets.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Included in Snapshot")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    Text("7 Mac security probes · \(activeAgentsCount) active agents · \(vm.selfUpdateRows.count) audit checks · \(vm.items.count) apps")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Spacer()
+                    Button {
+                        vm.exportSecurityAuditFormats(includeJSON: auditExportJSON, includeCSV: auditExportCSV)
+                    } label: {
+                        Label(exportTitle, systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                    .disabled(!auditExportJSON && !auditExportCSV)
+                }
+            }
+
+            if let note = vm.auditStatusNote {
+                Text(note)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func auditCubeFace(width: CGFloat) -> some View {
         let activeAgents = vm.launchAgents.filter { $0.isEnabled }
         let suspectAgents = vm.launchAgents.filter { $0.riskLevel == .suspicious }
         let reviewAgents = vm.launchAgents.filter { $0.riskLevel == .review }
@@ -8044,21 +8151,22 @@ struct DashboardView: View {
             vm.timeMachineEnabled
         ].filter { $0 == true }.count
         let useTwoCols = (width >= 760)
+        let firewallUrls = [
+            "x-apple.systempreferences:com.apple.preference.security?Firewall",
+            "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+        ]
+        let fileVaultUrls = [
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?FileVault",
+            "x-apple.systempreferences:com.apple.preference.security?FDE"
+        ]
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 CenteredWrapLayout(spacing: 8, lineSpacing: 7) {
                     Button {
-                        vm.showCubeFace(.updates)
+                        vm.showCubeFace(.myMac)
                     } label: {
-                        Label("Update Xguard", systemImage: "chevron.left")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-
-                    Button {
-                        vm.showCubeFace(.main)
-                    } label: {
-                        Label("Apps", systemImage: "square.grid.2x2")
+                        Label("My Mac", systemImage: "chevron.left")
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
@@ -8069,16 +8177,6 @@ struct DashboardView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-
-                    Button {
-                        vm.refreshSystemIndicators()
-                        vm.loadLaunchAgents()
-                        vm.loadStartupApps()
-                    } label: {
-                        Label(vm.isLoadingAgents ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                    .disabled(vm.isLoadingAgents)
                 }
 
                 // Card 1: Mac Security Posture + Time Machine
@@ -8098,13 +8196,13 @@ struct DashboardView: View {
                                     title: "macOS Firewall",
                                     isActive: vm.firewallEnabled,
                                     detail: vm.firewallDetail,
-                                    settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+                                    settingsUrls: firewallUrls
                                 )
                                 auditPostureTile(
                                     title: "Stealth Mode",
                                     isActive: vm.stealthEnabled,
                                     detail: vm.stealthDetail,
-                                    settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+                                    settingsUrls: firewallUrls
                                 )
                             }
                             GridRow {
@@ -8112,7 +8210,7 @@ struct DashboardView: View {
                                     title: "FileVault Encryption",
                                     isActive: vm.fileVaultEnabled,
                                     detail: vm.fileVaultDetail,
-                                    settingsUrl: "x-apple.systempreferences:com.apple.preference.security?FDE"
+                                    settingsUrls: fileVaultUrls
                                 )
                                 auditPostureTile(
                                     title: "Gatekeeper",
@@ -8137,17 +8235,17 @@ struct DashboardView: View {
                             title: "Time Machine",
                             isActive: vm.timeMachineEnabled,
                             detail: vm.timeMachineDetail,
-                            settingsUrl: "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension"
+                            settingsUrls: ["x-apple.systempreferences:com.apple.Time-Machine-Settings.extension"]
                         )
                     } else {
                         VStack(spacing: 8) {
-                            auditPostureTile(title: "macOS Firewall", isActive: vm.firewallEnabled, detail: vm.firewallDetail, settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall")
-                            auditPostureTile(title: "Stealth Mode", isActive: vm.stealthEnabled, detail: vm.stealthDetail, settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall")
-                            auditPostureTile(title: "FileVault Encryption", isActive: vm.fileVaultEnabled, detail: vm.fileVaultDetail, settingsUrl: "x-apple.systempreferences:com.apple.preference.security?FDE")
+                            auditPostureTile(title: "macOS Firewall", isActive: vm.firewallEnabled, detail: vm.firewallDetail, settingsUrls: firewallUrls)
+                            auditPostureTile(title: "Stealth Mode", isActive: vm.stealthEnabled, detail: vm.stealthDetail, settingsUrls: firewallUrls)
+                            auditPostureTile(title: "FileVault Encryption", isActive: vm.fileVaultEnabled, detail: vm.fileVaultDetail, settingsUrls: fileVaultUrls)
                             auditPostureTile(title: "Gatekeeper", isActive: vm.gatekeeperEnabled, detail: vm.gatekeeperDetail)
                             auditPostureTile(title: "XProtect", isActive: vm.xprotectEnabled, detail: vm.xprotectDetail)
                             auditPostureTile(title: "System Integrity (SIP)", isActive: vm.sipEnabled, detail: vm.sipDetail)
-                            auditPostureTile(title: "Time Machine", isActive: vm.timeMachineEnabled, detail: vm.timeMachineDetail, settingsUrl: "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension")
+                            auditPostureTile(title: "Time Machine", isActive: vm.timeMachineEnabled, detail: vm.timeMachineDetail, settingsUrls: ["x-apple.systempreferences:com.apple.Time-Machine-Settings.extension"])
                         }
                     }
                 }
@@ -8244,66 +8342,6 @@ struct DashboardView: View {
                                     .padding(.top, 2)
                             }
                         }
-                    }
-                }
-                .padding(16)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
-
-                // Card 3: Export Formats
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Export Compliance Snapshot")
-                        .font(.subheadline.weight(.bold))
-
-                    Toggle(isOn: $auditExportJSON) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("JSON Report (.json)")
-                                .font(.subheadline.weight(.medium))
-                            Text("Structured snapshot: 7 macOS posture probes, Time Machine, active agents, pinned Team IDs & app inventory.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-
-                    Divider()
-
-                    Toggle(isOn: $auditExportCSV) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("CSV Spreadsheet (.csv)")
-                                .font(.subheadline.weight(.medium))
-                            Text("Spreadsheet-ready rows for Numbers, Excel, or compliance tickets.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-
-                    Divider()
-
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Included in Snapshot")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.secondary)
-                            Text("7 Mac security probes · \(activeAgents.count) active agents · \(vm.selfUpdateRows.count) audit checks · \(vm.items.count) apps")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            vm.exportSecurityAuditFormats(includeJSON: auditExportJSON, includeCSV: auditExportCSV)
-                        } label: {
-                            Label(exportTitle, systemImage: "square.and.arrow.up")
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-                        .disabled(!auditExportJSON && !auditExportCSV)
-                    }
-
-                    if let note = vm.auditStatusNote {
-                        Text(note)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
                     }
                 }
                 .padding(16)
@@ -9116,7 +9154,7 @@ struct DashboardView: View {
                     HStack(spacing: 8) {
                         Image(systemName: hasBatt ? "chart.line.uptrend.xyaxis" : "gearshape.2.fill")
                             .foregroundStyle(Color.accentColor)
-                        Text(hasBatt ? "24-Hour Charge & Wake Log" : "macOS Power & Menu Bar Settings")
+                        Text(hasBatt ? "24-Hour Charge & Wake Log" : "macOS Power Settings")
                             .font(.subheadline.weight(.bold))
                         Spacer()
                     }
@@ -9137,18 +9175,9 @@ struct DashboardView: View {
                             Label("Apple Battery Settings (Optimized Charging)…", systemImage: "bolt.badge.checkmark")
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-
-                        Button {
-                            if let u = URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension") {
-                                NSWorkspace.shared.open(u)
-                            }
-                        } label: {
-                            Label("Menu Bar Options…", systemImage: "menubar.rectangle")
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
                     }
 
-                    Text("macOS reserves Optimized Battery Charging, 80% Charge Limit, and Menu Bar Battery Percentage for Apple System Settings.")
+                    Text("macOS reserves Optimized Battery Charging and 80% Charge Limit for Apple System Settings.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -9250,6 +9279,36 @@ struct DashboardView: View {
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
                     .disabled(vm.macSpecs == nil)
+
+                    Button {
+                        vm.showCubeFace(.audit)
+                    } label: {
+                        Label("Audit", systemImage: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+                    .help("Open Mac Security & Patch Audit")
+
+                    Button {
+                        if let u = URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension") {
+                            NSWorkspace.shared.open(u)
+                        }
+                    } label: {
+                        Label("Menu Bar Options…", systemImage: "menubar.rectangle")
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                    .help("Open macOS Control Center & Menu Bar settings")
+
+                    Button {
+                        openAppleTerminal()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "terminal.fill")
+                                .foregroundStyle(Color(red: 0.28, green: 0.92, blue: 0.44))
+                            Text("Terminal")
+                        }
+                    }
+                    .buttonStyle(SoftActionButtonStyle(tone: .terminalDark, isNightMode: vm.isNightMode))
+                    .help("Open Apple Terminal")
                 }
 
                 if splitColumns {
@@ -9263,8 +9322,8 @@ struct DashboardView: View {
 
                         VStack(alignment: .leading, spacing: 12) {
                             startupAppsCard
-                            goldenSetupProfileCard
                             updateLogToggleCard
+                            exportComplianceSnapshotCard
                         }
                         .frame(width: min(max(width * 0.41, 310), 430), alignment: .topLeading)
                     }
@@ -9278,8 +9337,8 @@ struct DashboardView: View {
                         Rectangle()
                             .fill(dividerColor)
                             .frame(height: 1)
-                        goldenSetupProfileCard
                         updateLogToggleCard
+                        exportComplianceSnapshotCard
                     }
                 }
             }
@@ -9480,16 +9539,14 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
-    private func securityLedLinkButton(label: String, isActive: Bool?, detail: String, settingsUrl: String) -> some View {
+    private func securityLedLinkButton(label: String, isActive: Bool?, detail: String, settingsUrls: [String], hintSuffix: String = "") -> some View {
         Button {
-            if let u = URL(string: settingsUrl) {
-                NSWorkspace.shared.open(u)
-            }
+            openSystemSettingsUrls(settingsUrls)
         } label: {
             dualLedPill(label: label, isActive: isActive)
         }
         .buttonStyle(.plain)
-        .help(detail + " — Click to open \(label) settings")
+        .help(detail + " — Click to open \(label) settings" + hintSuffix)
     }
 
     private func snapshotMetaLine(_ snap: ApfsSnapshotItem) -> String {
@@ -9776,6 +9833,12 @@ struct DashboardView: View {
 
                     storageUsageCard(disk)
                 }
+
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+
+                goldenSetupProfileCard
 
                 Rectangle()
                     .fill(dividerColor)
@@ -10310,19 +10373,29 @@ struct DashboardView: View {
                 label: "Firewall",
                 isActive: vm.firewallEnabled,
                 detail: vm.firewallDetail,
-                settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+                settingsUrls: [
+                    "x-apple.systempreferences:com.apple.preference.security?Firewall",
+                    "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+                ]
             )
             securityLedLinkButton(
                 label: "Stealth",
                 isActive: vm.stealthEnabled,
                 detail: vm.stealthDetail,
-                settingsUrl: "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+                settingsUrls: [
+                    "x-apple.systempreferences:com.apple.preference.security?Firewall",
+                    "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
+                ],
+                hintSuffix: " (Firewall → Options…)"
             )
             securityLedLinkButton(
                 label: "FileVault",
                 isActive: vm.fileVaultEnabled,
                 detail: vm.fileVaultDetail,
-                settingsUrl: "x-apple.systempreferences:com.apple.preference.security?FDE"
+                settingsUrls: [
+                    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?FileVault",
+                    "x-apple.systempreferences:com.apple.preference.security?FDE"
+                ]
             )
             securityLedDisplay(label: "Gatekeeper", isActive: vm.gatekeeperEnabled, detail: vm.gatekeeperDetail)
             securityLedDisplay(label: "XProtect", isActive: vm.xprotectEnabled, detail: vm.xprotectDetail)
@@ -10423,7 +10496,7 @@ struct DashboardView: View {
                 tone: vm.activeCubeFace == .backups ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to App Rollback Backups & APFS Local Snapshots")
+            .help("Rotate to App Rollback Backups, Golden Setup Profile & APFS Local Snapshots")
 
             Button {
                 vm.showCubeFace(.agents, toggleIfSame: true)
@@ -10442,10 +10515,10 @@ struct DashboardView: View {
                 Label(vm.pendingReleaseVer != nil ? "Update Xguard!" : "Update Xguard", systemImage: "shield.lefthalf.filled")
             }
             .buttonStyle(SoftActionButtonStyle(
-                tone: vm.activeCubeFace == .updates || vm.activeCubeFace == .audit || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
+                tone: vm.activeCubeFace == .updates || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to Update Xguard & Security Audit Export (⌘U)")
+            .help("Rotate to Update Xguard (⌘U)")
 
             Button {
                 vm.showCubeFace(.myMac, toggleIfSame: true)
@@ -10454,10 +10527,10 @@ struct DashboardView: View {
                     .accessibilityLabel("My Mac")
             }
             .buttonStyle(SoftActionButtonStyle(
-                tone: vm.activeCubeFace == .myMac ? .lightBlue : .neutralGrey,
+                tone: vm.activeCubeFace == .myMac || vm.activeCubeFace == .audit ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("My Mac — Hardware & Software Specs, Startup Apps (Login Items), Golden Setup Profile & Live Log")
+            .help("My Mac — Hardware & Software Specs, Audit, Terminal, Startup Apps & Export Compliance")
 
             Button {
                 vm.toggleNightMode()
