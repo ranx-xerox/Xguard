@@ -559,6 +559,52 @@ struct DiskSpaceInfo {
     let percentLabel: String
 }
 
+struct DiskHealthReport {
+    let isSolidState: Bool
+    let driveTypeLabel: String
+    let protocolLabel: String
+    let fileSystemLabel: String
+    let isFileVaultEncrypted: Bool
+    let isCoreStorageEncrypted: Bool
+    let bootDeviceId: String
+    let wholeDiskId: String
+    let apfsContainerId: String?
+    let smartStatusLabel: String
+    let smartctlAvailable: Bool
+    let healthPercent: Int?
+    let wearPercent: Int?
+    let temperatureC: Int?
+    let dataWrittenLabel: String?
+    let powerOnHours: Int?
+    let availableSparePercent: Int?
+    let mediaErrors: Int?
+    let unsafeShutdowns: Int?
+    let trashSizeLabel: String
+    let trashBytes: Int64
+    let collectedAt: String
+}
+
+struct SystemProcessEntry: Identifiable {
+    let id: String
+    let pid: Int32
+    let name: String
+    let cpuPercent: Double
+    let memoryMB: Double
+    let canQuitSafely: Bool
+}
+
+struct SystemLoadSnapshot {
+    let cpuTotalPercent: Double
+    let memoryUsedGB: Double
+    let memoryTotalGB: Double
+    let memoryUsedFraction: Double
+    let swapUsedLabel: String
+    let swapUsedMB: Double
+    let pressureLevel: String
+    let topProcesses: [SystemProcessEntry]
+    let collectedAt: String
+}
+
 enum AppFilterMode: String, CaseIterable, Identifiable {
     case all = "All"
     case updates = "Updates Ready"
@@ -747,6 +793,12 @@ final class UpdaterViewModel: ObservableObject {
     @Published var timeMachineEnabled: Bool? = nil
     @Published var timeMachineDetail: String = "Checking Time Machine..."
     @Published var diskSpaceInfo: DiskSpaceInfo? = nil
+    @Published var diskHealth: DiskHealthReport? = nil
+    @Published var isLoadingDiskHealth: Bool = false
+    @Published var isEmptyingTrash: Bool = false
+    @Published var showDiskRepairSheet: Bool = false
+    @Published var systemLoad: SystemLoadSnapshot? = nil
+    @Published var isLoadingSystemLoad: Bool = false
     @Published var showHiddenFinderFiles: Bool = false
     @Published var isTogglingHiddenFiles: Bool = false
     @Published var edgeSnapEnabled: Bool = false
@@ -815,6 +867,13 @@ final class UpdaterViewModel: ObservableObject {
     @Published var isExportingAudit: Bool = false
     @Published var manualOnlyReasons: [String: String] = (UserDefaults.standard.dictionary(forKey: "XguardManualOnlyAppsV1") as? [String: String]) ?? [:]
     @Published var manualOnlyUrls: [String: String] = (UserDefaults.standard.dictionary(forKey: "XguardManualOnlyUrlsV1") as? [String: String]) ?? [:]
+    @Published var skippedVersions: [String: String] = (UserDefaults.standard.dictionary(forKey: "XguardSkippedVersionsV1") as? [String: String]) ?? [:]
+    @Published var customWatchFeeds: [String: String] = (UserDefaults.standard.dictionary(forKey: "XguardCustomWatchFeedsV1") as? [String: String]) ?? [:]
+    @Published var failureCounts: [String: Int] = (UserDefaults.standard.dictionary(forKey: "XguardUpdateFailureCountsV1") as? [String: Int]) ?? [:]
+
+    var isRefreshingAny: Bool {
+        isScanning || isLoadingMacSpecs || isLoadingStartupApps || isLoadingBackups || isLoadingSnapshots || isLoadingAgents || isLoadingPower || isLoadingDiskHealth || isLoadingSystemLoad
+    }
 
     private let includeHomebrew = false
     private let includeMas = true
@@ -830,12 +889,32 @@ final class UpdaterViewModel: ObservableObject {
     private let disabledLoginItemsKey = "XguardDisabledLoginItemsV1"
     private let manualOnlyAppsStorageKey = "XguardManualOnlyAppsV1"
     private let manualOnlyUrlsStorageKey = "XguardManualOnlyUrlsV1"
+    private let skippedVersionsStorageKey = "XguardSkippedVersionsV1"
+    private let customWatchFeedsStorageKey = "XguardCustomWatchFeedsV1"
+    private let failureCountsStorageKey = "XguardUpdateFailureCountsV1"
     private let autoPruneBackupsStorageKey = "XguardAutoPruneBackups"
     private let pauseBatteryHotspotStorageKey = "XguardPauseBatteryHotspot"
     private let quietHoursEnabledStorageKey = "XguardQuietHoursEnabled"
     private let quietStartHourStorageKey = "XguardQuietStartHour"
     private let quietEndHourStorageKey = "XguardQuietEndHour"
     private let lsRegisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    private let curatedGitHubRepos: [String: String] = [
+        "filmcraft": "storytold/filmcraft",
+        "photocraft": "storytold/photocraft",
+        "artcraft": "storytold/artcraft",
+        "pearcleaner": "alienator88/Pearcleaner",
+        "latest": "mangerlahn/Latest",
+        "stats": "exelban/stats",
+        "maccy": "p0deje/Maccy",
+        "rectangle": "rxhanson/Rectangle",
+        "ice": "jordanbaird/Ice",
+        "iina": "iina/iina",
+        "keka": "aonez/Keka",
+        "utm": "utmapp/UTM",
+        "orbstack": "orbstack/orbstack",
+        "ghostty": "ghostty-org/ghostty",
+        "zed": "zed-industries/zed"
+    ]
 
     private var dirWatcherSources: [DispatchSourceFileSystemObject] = []
     private var autoScanDebounceWorkItem: DispatchWorkItem?
@@ -1222,11 +1301,13 @@ final class UpdaterViewModel: ObservableObject {
                 } else if face == .backups {
                     if !self.isLoadingBackups { self.loadBackups() }
                     if !self.isLoadingSnapshots { self.loadApfsSnapshots() }
+                    if !self.isLoadingDiskHealth { self.loadDiskHealth() }
                 } else if face == .agents && !self.isLoadingAgents {
                     self.loadLaunchAgents()
                 } else if face == .myMac {
                     if self.macSpecs == nil && !self.isLoadingMacSpecs { self.loadMacSpecs() }
                     if !self.isLoadingStartupApps { self.loadStartupApps() }
+                    if !self.isLoadingSystemLoad { self.loadSystemLoadSnapshot() }
                 } else if face == .power {
                     if !self.isLoadingPower { self.loadPowerStatus() }
                 } else if face == .audit {
@@ -1259,14 +1340,14 @@ final class UpdaterViewModel: ObservableObject {
     private func itemSortPriority(_ item: DepItem) -> Int {
         switch appSortMode {
         case .outdatedFirst:
-            if item.isOutdated && !item.isPinned && item.brokenReason == nil { return 0 }
+            if isEffectivelyOutdated(item) { return 0 }
             if item.brokenReason != nil { return 1 }
             if item.isPinned && item.isOutdated { return 2 }
             return 3
         case .updatableFirst:
             if item.brokenReason != nil { return 5 }
             if canShowUpdateButton(item) {
-                if item.isOutdated && !item.isPinned { return 0 }
+                if isEffectivelyOutdated(item) { return 0 }
                 if item.isPinned { return 2 }
                 return 1
             }
@@ -1277,7 +1358,7 @@ final class UpdaterViewModel: ObservableObject {
                 return item.isOutdated ? 0 : 1
             }
             if hasUnknownVersion(item) { return 2 }
-            if canShowUpdateButton(item) && item.isOutdated { return 3 }
+            if canShowUpdateButton(item) && isEffectivelyOutdated(item) { return 3 }
             return 4
         case .alphabetical:
             return 0
@@ -1290,7 +1371,7 @@ final class UpdaterViewModel: ObservableObject {
         case .all:
             base = items
         case .updates:
-            base = items.filter { $0.isOutdated && !$0.isPinned && $0.brokenReason == nil }
+            base = items.filter { isEffectivelyOutdated($0) }
         case .cli:
             base = items.filter { $0.manager == "Homebrew Formula" || ($0.appPath == nil && $0.brokenReason == nil) }
         case .pinned:
@@ -1320,7 +1401,7 @@ final class UpdaterViewModel: ObservableObject {
     func countForFilter(_ mode: AppFilterMode) -> Int {
         switch mode {
         case .all: return items.count
-        case .updates: return items.filter { $0.isOutdated && !$0.isPinned && $0.brokenReason == nil }.count
+        case .updates: return items.filter { isEffectivelyOutdated($0) }.count
         case .cli: return items.filter { $0.manager == "Homebrew Formula" || ($0.appPath == nil && $0.brokenReason == nil) }.count
         case .pinned: return items.filter { $0.isPinned }.count
         case .ghost: return items.filter { $0.brokenReason != nil }.count
@@ -1808,6 +1889,177 @@ final class UpdaterViewModel: ObservableObject {
         }.resume()
         _ = sem.wait(timeout: .now() + 10)
         return result
+    }
+
+    private func extractGitHubOwnerRepo(from raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if !raw.contains("://") && raw.contains("/") && !raw.contains(" ") {
+            let parts = raw.split(separator: "/").map(String.init)
+            if parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty {
+                return "\(parts[0])/\(parts[1].replacingOccurrences(of: ".git", with: ""))"
+            }
+        }
+        guard let url = URL(string: raw), let host = url.host?.lowercased() else { return nil }
+        if host == "github.com" || host == "www.github.com" {
+            let parts = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+            if parts.count >= 2 {
+                let owner = parts[0]
+                let repo = parts[1].replacingOccurrences(of: ".git", with: "")
+                let blockedOwners = Set(["apps", "features", "topics", "collections", "orgs", "sponsors", "settings", "notifications", "marketplace"])
+                if !blockedOwners.contains(owner.lowercased()) && !repo.isEmpty {
+                    return "\(owner)/\(repo)"
+                }
+            }
+        }
+        return nil
+    }
+
+    private func fetchTextSync(urlString: String, timeout: TimeInterval = 8) -> String? {
+        guard let url = URL(string: urlString), url.scheme == "https" else { return nil }
+        var output: String? = nil
+        let sem = DispatchSemaphore(value: 0)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
+        req.setValue("Xguard/1.0 (+https://github.com/ranx-xerox/Xguard)", forHTTPHeaderField: "User-Agent")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            defer { sem.signal() }
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) { return }
+            if let data = data, let text = String(data: data, encoding: .utf8) {
+                output = text
+            }
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeout + 1)
+        return output
+    }
+
+    private func cleanReleaseVersionFromTag(_ tag: String) -> String {
+        var s = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let decoded = s.removingPercentEncoding { s = decoded }
+        if let rx = try? NSRegularExpression(pattern: "(?:^|[^0-9])v?([0-9]+(?:\\.[0-9]+){1,3}(?:-[A-Za-z0-9.]+)?)", options: [.caseInsensitive]),
+           let m = rx.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+           let r = Range(m.range(at: 1), in: s) {
+            return String(s[r])
+        }
+        if s.lowercased().hasPrefix("v") && s.count > 1 {
+            s = String(s.dropFirst())
+        }
+        return s
+    }
+
+    private func checkGitHubReleasesAtom(
+        ownerRepo: String,
+        allowPrerelease: Bool = false,
+        requireArm64IfAvailable: Bool = false
+    ) -> (version: String, downloadUrl: String?, releasePageUrl: String)? {
+        guard let atomXml = fetchTextSync(urlString: "https://github.com/\(ownerRepo)/releases.atom", timeout: 8) else {
+            return nil
+        }
+        // Extract <entry> blocks from public GitHub Atom feed (zero API rate-limit!)
+        let entryParts = atomXml.components(separatedBy: "<entry>")
+        guard entryParts.count > 1 else { return nil }
+
+        let linkRx = try? NSRegularExpression(pattern: "href=\"(https://github\\.com/[^\"]+/releases/tag/([^\"]+))\"", options: [])
+        let titleRx = try? NSRegularExpression(pattern: "<title[^>]*>([^<]+)</title>", options: [])
+
+        var bestTag: String? = nil
+        var bestVer: String? = nil
+        var bestPage: String? = nil
+
+        for rawEntry in entryParts.dropFirst().prefix(15) {
+            let entry = rawEntry.components(separatedBy: "</entry>").first ?? rawEntry
+            guard let linkRx = linkRx,
+                  let lm = linkRx.firstMatch(in: entry, range: NSRange(entry.startIndex..., in: entry)),
+                  let pageRange = Range(lm.range(at: 1), in: entry),
+                  let tagRange = Range(lm.range(at: 2), in: entry) else { continue }
+            let pageUrl = String(entry[pageRange])
+            let rawTag = String(entry[tagRange])
+            let decodedTag = rawTag.removingPercentEncoding ?? rawTag
+
+            var titleText = ""
+            if let titleRx = titleRx,
+               let tm = titleRx.firstMatch(in: entry, range: NSRange(entry.startIndex..., in: entry)),
+               let tr = Range(tm.range(at: 1), in: entry) {
+                titleText = String(entry[tr])
+            }
+            let combinedLower = (decodedTag + " " + titleText).lowercased()
+            let looksPre = DepItemCompare.isPrereleaseVersion(decodedTag)
+                || combinedLower.contains("nightly")
+                || combinedLower.contains("canary")
+                || combinedLower.contains("alpha")
+                || combinedLower.contains("beta")
+                || combinedLower.contains("-rc")
+                || combinedLower.contains("pre-release")
+                || combinedLower.contains("prerelease")
+                || combinedLower.contains("preview")
+            if looksPre && !allowPrerelease { continue }
+
+            let ver = cleanReleaseVersionFromTag(decodedTag)
+            if DepItemCompare.isPlaceholder(ver) { continue }
+            if bestVer == nil || DepItemCompare.compare(ver, bestVer!) > 0 {
+                bestVer = ver
+                bestTag = rawTag
+                bestPage = pageUrl
+            }
+        }
+
+        guard let winVer = bestVer, let winTag = bestTag, let winPage = bestPage else { return nil }
+
+        // Resolve direct macOS asset from public expanded_assets HTML fragment (also zero API rate-limit)
+        var pickedAssetUrl: String? = nil
+        if let assetsHtml = fetchTextSync(urlString: "https://github.com/\(ownerRepo)/releases/expanded_assets/\(winTag)", timeout: 8),
+           let hrefRx = try? NSRegularExpression(pattern: "href=\"(/[^\"]+/releases/download/[^\"]+)\"", options: []) {
+            let matches = hrefRx.matches(in: assetsHtml, range: NSRange(assetsHtml.startIndex..., in: assetsHtml))
+            var bestScore = Int.min
+            #if arch(arm64)
+            let isHostArm = true
+            #else
+            let isHostArm = false
+            #endif
+            let preferArm = isHostArm || requireArm64IfAvailable
+
+            for m in matches {
+                guard let r = Range(m.range(at: 1), in: assetsHtml) else { continue }
+                let relPath = String(assetsHtml[r])
+                let fileName = (relPath as NSString).lastPathComponent.lowercased()
+
+                // Skip non-macOS, web/wasm, source, or checksum/signature files
+                let badTokens = [".exe", ".msi", ".appimage", ".deb", ".rpm", ".tar.gz", ".tar.xz", ".sha256", ".sha512", ".sig", ".asc", ".blockmap", ".yml", ".yaml", ".txt", ".json", "windows", "win32", "win64", "linux", "ubuntu", "debian", "fedora", "android", "-web-", "_web_", "wasm"]
+                if badTokens.contains(where: { fileName.contains($0) }) { continue }
+                let isDmg = fileName.hasSuffix(".dmg")
+                let isZip = fileName.hasSuffix(".zip")
+                let isPkg = fileName.hasSuffix(".pkg")
+                guard isDmg || isZip || isPkg else { continue }
+
+                var score = 0
+                if isDmg { score += 50 }
+                else if isZip { score += 35 }
+                else if isPkg { score += 10 }
+
+                let mentionsMac = fileName.contains("mac") || fileName.contains("darwin") || fileName.contains("osx")
+                let mentionsUniversal = fileName.contains("universal") || fileName.contains("univ")
+                let mentionsArm = fileName.contains("arm64") || fileName.contains("aarch64") || fileName.contains("apple-silicon") || fileName.contains("m1")
+                let mentionsIntel = fileName.contains("x86_64") || fileName.contains("x64") || fileName.contains("amd64") || fileName.contains("intel")
+
+                if mentionsMac { score += 30 }
+                if mentionsUniversal {
+                    score += 35
+                } else if preferArm {
+                    if mentionsArm { score += 40 }
+                    else if mentionsIntel { score -= 45 }
+                } else {
+                    if mentionsIntel { score += 40 }
+                    else if mentionsArm { score -= 45 }
+                }
+                if fileName.contains("cli") && !fileName.contains("app") { score -= 30 }
+
+                if score > bestScore {
+                    bestScore = score
+                    pickedAssetUrl = "https://github.com" + relPath
+                }
+            }
+        }
+
+        return (winVer, pickedAssetUrl, winPage)
     }
 
     private func unregisterFromLaunchServices(_ appPath: String) {
@@ -2375,6 +2627,93 @@ final class UpdaterViewModel: ObservableObject {
                         managerLabel = "Built-in / Vendor Updater"
                     }
 
+                    // Direct GitHub Releases (public releases.atom — zero API rate limit) & User Custom Watch Feed
+                    if !isMas {
+                        let appStorageKey = URL(fileURLWithPath: appPath).lastPathComponent.lowercased()
+                        let customFeedsSnapshot = (UserDefaults.standard.dictionary(forKey: self.customWatchFeedsStorageKey) as? [String: String]) ?? [:]
+                        let customFeedInput = customFeedsSnapshot[appStorageKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                        var customFeedApplied = false
+                        if let customRaw = customFeedInput, !customRaw.isEmpty {
+                            if let customGhRepo = self.extractGitHubOwnerRepo(from: customRaw) {
+                                if let gh = self.checkGitHubReleasesAtom(ownerRepo: customGhRepo, allowPrerelease: wantsPre, requireArm64IfAvailable: installedHasArm64) {
+                                    latestVer = gh.version
+                                    latestBuild = nil
+                                    if let gDl = gh.downloadUrl { dlUrl = gDl }
+                                    homeUrl = gh.releasePageUrl
+                                    sha256Hex = nil
+                                    managerLabel = "Custom Feed"
+                                    outdated = DepItemCompare.isNewer(
+                                        latest: gh.version,
+                                        latestBuild: nil,
+                                        thanInstalled: installedVer,
+                                        installedBuild: installedBuild,
+                                        sourceIsCask: false,
+                                        allowPrerelease: wantsPre
+                                    )
+                                    customFeedApplied = true
+                                }
+                            } else if customRaw.hasPrefix("https://") {
+                                if let sp = self.checkSparkleFeed(customRaw, allowPrerelease: wantsPre, requireArm64IfAvailable: installedHasArm64) {
+                                    latestVer = sp.version
+                                    latestBuild = sp.build
+                                    if let sDl = sp.downloadUrl { dlUrl = sDl }
+                                    managerLabel = "Custom Feed"
+                                    outdated = DepItemCompare.isNewer(
+                                        latest: sp.version,
+                                        latestBuild: sp.build,
+                                        thanInstalled: installedVer,
+                                        installedBuild: installedBuild,
+                                        sourceIsCask: false,
+                                        allowPrerelease: wantsPre
+                                    )
+                                    customFeedApplied = true
+                                }
+                            }
+                        }
+
+                        if !customFeedApplied {
+                            let normApp = self.normalizeAppKey(appName)
+                            let normEntry = self.normalizeAppKey(entry)
+                            let resolvedGhRepo: String? = self.curatedGitHubRepos[normApp]
+                                ?? self.curatedGitHubRepos[normEntry]
+                                ?? self.extractGitHubOwnerRepo(from: catalogMatch?.homepage)
+                                ?? self.extractGitHubOwnerRepo(from: catalogMatch?.downloadUrl)
+                                ?? self.extractGitHubOwnerRepo(from: plistHome)
+                                ?? self.extractGitHubOwnerRepo(from: feedUrl)
+
+                            if let ghRepo = resolvedGhRepo,
+                               let gh = self.checkGitHubReleasesAtom(ownerRepo: ghRepo, allowPrerelease: wantsPre, requireArm64IfAvailable: installedHasArm64) {
+                                let ghNewerThanCurrent = DepItemCompare.isPlaceholder(latestVer)
+                                    || DepItemCompare.isNewer(
+                                        latest: gh.version,
+                                        latestBuild: nil,
+                                        thanInstalled: latestVer,
+                                        installedBuild: latestBuild,
+                                        sourceIsCask: false,
+                                        allowPrerelease: wantsPre
+                                    )
+                                let needsAssetUpgrade = (dlUrl == nil && gh.downloadUrl != nil && DepItemCompare.compare(gh.version, latestVer) >= 0)
+                                if ghNewerThanCurrent || needsAssetUpgrade || managerLabel == "Built-in / Vendor Updater" {
+                                    latestVer = gh.version
+                                    latestBuild = nil
+                                    if let gDl = gh.downloadUrl { dlUrl = gDl }
+                                    homeUrl = gh.releasePageUrl
+                                    sha256Hex = nil
+                                    managerLabel = "GitHub Releases"
+                                    outdated = DepItemCompare.isNewer(
+                                        latest: gh.version,
+                                        latestBuild: nil,
+                                        thanInstalled: installedVer,
+                                        installedBuild: installedBuild,
+                                        sourceIsCask: false,
+                                        allowPrerelease: wantsPre
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if homeUrl == nil {
                         if let dl = dlUrl {
                             homeUrl = dl
@@ -2621,13 +2960,115 @@ final class UpdaterViewModel: ObservableObject {
         urls.removeValue(forKey: key)
         manualOnlyUrls = urls
         UserDefaults.standard.set(urls, forKey: manualOnlyUrlsStorageKey)
+        var counts = failureCounts
+        counts.removeValue(forKey: key)
+        failureCounts = counts
+        UserDefaults.standard.set(counts, forKey: failureCountsStorageKey)
         failedIds.remove(item.id)
-        statusMessage = "Auto-update check reset for \(item.name) — you can retry Update."
+        statusMessage = "Auto-update re-enabled for \(item.name) — you can retry Update."
+    }
+
+    func markVendorOnly(_ item: DepItem, reason: String = "Vendor Managed — updates handled inside the app or via vendor website") {
+        recordManualOnlyApp(item, reason: reason)
+        statusMessage = "\(item.name) switched to Vendor Managed (removed from auto-updates)."
+    }
+
+    func isVersionSkipped(_ item: DepItem) -> Bool {
+        let key = manualAppStorageKey(item)
+        guard let skippedVer = skippedVersions[key], !skippedVer.isEmpty else { return false }
+        return skippedVer == item.latestVersion
+    }
+
+    func skipVersion(_ item: DepItem) {
+        let key = manualAppStorageKey(item)
+        var map = skippedVersions
+        map[key] = item.latestVersion
+        skippedVersions = map
+        UserDefaults.standard.set(map, forKey: skippedVersionsStorageKey)
+        statusMessage = "Skipped \(item.name) v\(item.latestVersion) — will resurface on the next release."
+    }
+
+    func clearSkippedVersion(_ item: DepItem) {
+        let key = manualAppStorageKey(item)
+        var map = skippedVersions
+        map.removeValue(forKey: key)
+        skippedVersions = map
+        UserDefaults.standard.set(map, forKey: skippedVersionsStorageKey)
+        statusMessage = "Un-skipped \(item.name) v\(item.latestVersion)."
+    }
+
+    func customWatchFeed(for item: DepItem) -> String? {
+        let key = manualAppStorageKey(item)
+        let val = customWatchFeeds[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (val?.isEmpty == false) ? val : nil
+    }
+
+    func setCustomWatchFeed(for item: DepItem, feed: String?) {
+        let key = manualAppStorageKey(item)
+        var map = customWatchFeeds
+        let cleaned = feed?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if cleaned.isEmpty {
+            map.removeValue(forKey: key)
+            statusMessage = "Removed custom watch feed for \(item.name)."
+        } else {
+            map[key] = cleaned
+            statusMessage = "Saved custom watch feed for \(item.name) — scanning..."
+        }
+        customWatchFeeds = map
+        UserDefaults.standard.set(map, forKey: customWatchFeedsStorageKey)
+        scanDependencies(forceRefresh: true)
+    }
+
+    func promptCustomWatchFeed(for item: DepItem) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Watch GitHub Repo or RSS / Sparkle Feed"
+        alert.informativeText = "Attach a GitHub repository (e.g. storytold/filmcraft or https://github.com/owner/repo) or a direct HTTPS Sparkle/Atom feed URL for \(item.name). Leave blank to clear."
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        input.placeholderString = "owner/repo or https://.../appcast.xml"
+        input.stringValue = customWatchFeed(for: item) ?? ""
+        alert.accessoryView = input
+        alert.addButton(withTitle: "Save & Scan")
+        alert.addButton(withTitle: "Cancel")
+        if customWatchFeed(for: item) != nil {
+            alert.addButton(withTitle: "Remove Feed")
+        }
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            setCustomWatchFeed(for: item, feed: input.stringValue)
+        } else if resp == .alertThirdButtonReturn {
+            setCustomWatchFeed(for: item, feed: nil)
+        }
+    }
+
+    @discardableResult
+    func recordUpdateFailure(_ item: DepItem, reason: String, isStructural: Bool) -> Bool {
+        let key = manualAppStorageKey(item)
+        var counts = failureCounts
+        let nextCount = (counts[key] ?? 0) + 1
+        counts[key] = nextCount
+        failureCounts = counts
+        UserDefaults.standard.set(counts, forKey: failureCountsStorageKey)
+        if isStructural || nextCount >= 2 {
+            let cleanReason = isStructural
+                ? reason
+                : "Auto-switched to Vendor Managed after \(nextCount) failed attempts (\(reason))"
+            recordManualOnlyApp(item, reason: cleanReason)
+            return true
+        }
+        return false
+    }
+
+    func isEffectivelyOutdated(_ item: DepItem) -> Bool {
+        guard item.isOutdated && !item.isPinned && item.brokenReason == nil else { return false }
+        if isVersionSkipped(item) { return false }
+        if isLearnedManualOnly(item) { return false }
+        return true
     }
 
     func canAutoUpdate(_ item: DepItem) -> Bool {
         if item.isPinned || item.brokenReason != nil { return false }
-        if hasUnknownVersion(item) { return false }
+        if hasUnknownVersion(item) || isVersionSkipped(item) { return false }
         if manualUpdateReason(for: item) != nil { return false }
         let hasUpdater = item.downloadUrl != nil
             || item.manager == "Mac App Store"
@@ -2837,18 +3278,30 @@ final class UpdaterViewModel: ObservableObject {
                     self.logOutput += "\n[\(item.manager)] \(item.name): \(finalRes.message)\n"
                     if finalRes.ok {
                         self.refreshUpdatedItem(id: item.id, targetAppPath: targetPath)
+                        let key = self.manualAppStorageKey(item)
+                        if self.failureCounts[key] != nil {
+                            var counts = self.failureCounts
+                            counts.removeValue(forKey: key)
+                            self.failureCounts = counts
+                            UserDefaults.standard.set(counts, forKey: self.failureCountsStorageKey)
+                        }
                         if let rPath = relaunchTargetAfterUpdate {
                             self.relaunchAppBundle(at: rPath)
                         }
+                        self.statusMessage = finalRes.message
                     } else {
                         self.failedIds.insert(item.id)
-                        if let mReason = learnedManualReason {
-                            self.recordManualOnlyApp(item, reason: mReason)
-                        }
+                        let switched = self.recordUpdateFailure(
+                            item,
+                            reason: learnedManualReason ?? finalRes.message,
+                            isStructural: learnedManualReason != nil
+                        )
+                        self.statusMessage = switched
+                            ? "\(item.name) switched to Vendor Managed (update via vendor website or inside the app)."
+                            : finalRes.message
                     }
                     self.isUpdating = false
                     self.updatingId = nil
-                    self.statusMessage = finalRes.message
                 }
                 return
             }
@@ -3347,6 +3800,7 @@ final class UpdaterViewModel: ObservableObject {
                 self.quitRunningApplications(appsToQuitBatch)
             }
             var okCount = 0
+            var switchedToVendorCount = 0
             var succeededIds = Set<String>()
             var needsAdmin: [StagedAppUpdate] = []
             defer {
@@ -3364,19 +3818,31 @@ final class UpdaterViewModel: ObservableObject {
                     self.batchUpdateLabel = "Updating \(stepNum)/\(targets.count) — \(item.name)..."
                     self.statusMessage = "Updating \(stepNum)/\(targets.count) — \(item.name)..."
                 }
-                if (item.manager == "Sparkle Appcast" || item.manager == "Sparkle + Vendor Cask" || item.manager == "Vendor Website"),
+                let isDirectArchiveManager = item.manager == "Sparkle Appcast"
+                    || item.manager == "Sparkle + Vendor Cask"
+                    || item.manager == "Vendor Website"
+                    || item.manager == "GitHub Releases"
+                    || item.manager == "Custom Feed"
+                if isDirectArchiveManager,
                    let dl = item.downloadUrl, let path = item.appPath {
                     let stagedRes = self.stageSparkleUpdate(item: item, downloadUrl: dl, targetAppPath: path)
                     guard let staged = stagedRes.staged else {
                         let errMsg = stagedRes.error ?? "Failed staging \(item.name)."
                         let learnedReason = stagedRes.manualOnlyReason
+                        let semSwitch = DispatchSemaphore(value: 0)
+                        var didSwitch = false
                         DispatchQueue.main.async {
                             self.logOutput += "\n[\(item.manager)] \(errMsg)"
                             self.failedIds.insert(item.id)
-                            if let mReason = learnedReason {
-                                self.recordManualOnlyApp(item, reason: mReason)
-                            }
+                            didSwitch = self.recordUpdateFailure(
+                                item,
+                                reason: learnedReason ?? errMsg,
+                                isStructural: learnedReason != nil
+                            )
+                            semSwitch.signal()
                         }
+                        _ = semSwitch.wait(timeout: .now() + 2)
+                        if didSwitch { switchedToVendorCount += 1 }
                         continue
                     }
                     let direct = self.tryDirectUserReplace(newAppPath: staged.newAppPath, targetAppPath: staged.targetAppPath)
@@ -3441,10 +3907,15 @@ final class UpdaterViewModel: ObservableObject {
                 for (itemId, rPath) in relaunchPathsAfterBatch where succeededIds.contains(itemId) {
                     self.relaunchAppBundle(at: rPath)
                 }
-                let manualSuffix = skippedManualCount > 0
-                    ? " · \(skippedManualCount) app(s) require in-app or website update"
-                    : ""
-                self.statusMessage = "Completed \(okCount)/\(targets.count) app updates\(manualSuffix)."
+                var notes: [String] = []
+                if switchedToVendorCount > 0 {
+                    notes.append("\(switchedToVendorCount) switched to Vendor Managed")
+                }
+                if skippedManualCount > 0 {
+                    notes.append("\(skippedManualCount) vendor-managed")
+                }
+                let suffix = notes.isEmpty ? "" : " · " + notes.joined(separator: " · ")
+                self.statusMessage = "Completed \(okCount)/\(targets.count) app updates\(suffix)."
                 self.scanDependencies()
             }
         }
@@ -4442,6 +4913,511 @@ final class UpdaterViewModel: ObservableObject {
                     : "\(finalEntries.count) backed-up app bundle(s)\(prunedNote)\(pruneTag)."
             }
         }
+    }
+
+    // MARK: - Unified Refresh All
+
+    func refreshAllModules() {
+        guard !isUpdating else { return }
+        statusMessage = "Refreshing all Xguard modules..."
+        refreshSystemIndicators()
+        if !isScanning { scanDependencies(forceRefresh: true) }
+        if !isLoadingMacSpecs { loadMacSpecs() }
+        if !isLoadingStartupApps { loadStartupApps() }
+        if !isLoadingSystemLoad { loadSystemLoadSnapshot() }
+        if !isLoadingBackups { loadBackups() }
+        if !isLoadingSnapshots { loadApfsSnapshots() }
+        if !isLoadingDiskHealth { loadDiskHealth() }
+        if !isLoadingAgents { loadLaunchAgents() }
+        if !isLoadingPower { loadPowerStatus() }
+        if !isCheckingSelfUpdate { checkSelfUpdatesAndSecurity() }
+    }
+
+    // MARK: - Tranche 2: SSD / DriveDx-Style SMART Health, Trash & Disk Repair
+
+    private func parsePlistOutput(_ stdout: String) -> [String: Any]? {
+        guard let data = stdout.data(using: .utf8),
+              let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let dict = obj as? [String: Any] else {
+            return nil
+        }
+        return dict
+    }
+
+    private func measureTrashBytes() -> Int64 {
+        let trashPath = homePath(".Trash")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: trashPath),
+              let enumerator = fm.enumerator(atPath: trashPath) else {
+            return 0
+        }
+        var total: Int64 = 0
+        var scanned = 0
+        while let rel = enumerator.nextObject() as? String {
+            scanned += 1
+            if scanned > 15000 { break }
+            let full = trashPath + "/" + rel
+            if let attrs = try? fm.attributesOfItem(atPath: full),
+               let ftype = attrs[.type] as? FileAttributeType,
+               ftype == .typeRegular,
+               let sz = attrs[.size] as? NSNumber {
+                total += sz.int64Value
+            }
+        }
+        return total
+    }
+
+    private func findSmartctlBinary() -> String? {
+        let candidates = [
+            "/opt/homebrew/sbin/smartctl",
+            "/opt/homebrew/bin/smartctl",
+            "/usr/local/sbin/smartctl",
+            "/usr/local/bin/smartctl"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    func loadDiskHealth() {
+        guard !isLoadingDiskHealth else { return }
+        isLoadingDiskHealth = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let diskInfo = self.computeRootDiskSpace()
+            let trashBytes = self.measureTrashBytes()
+            let fmt = ByteCountFormatter()
+            fmt.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+            fmt.countStyle = .file
+            let trashLabel = trashBytes == 0 ? "Empty" : fmt.string(fromByteCount: trashBytes)
+
+            let rootRes = self.runShell("/usr/sbin/diskutil info -plist / 2>/dev/null")
+            let dataRes = self.runShell("/usr/sbin/diskutil info -plist /System/Volumes/Data 2>/dev/null")
+            let rootPlist = self.parsePlistOutput(rootRes.stdout) ?? [:]
+            let dataPlist = self.parsePlistOutput(dataRes.stdout) ?? [:]
+
+            let bootDeviceId = (dataPlist["DeviceIdentifier"] as? String)
+                ?? (rootPlist["DeviceIdentifier"] as? String)
+                ?? "disk1s1"
+            let parentWhole = (rootPlist["ParentWholeDisk"] as? String)
+                ?? (dataPlist["ParentWholeDisk"] as? String)
+                ?? "disk0"
+            let apfsContainerId = (rootPlist["APFSContainerReference"] as? String)
+                ?? (dataPlist["APFSContainerReference"] as? String)
+            let fsName = (dataPlist["FilesystemName"] as? String)
+                ?? (rootPlist["FilesystemName"] as? String)
+                ?? (rootPlist["FilesystemType"] as? String)
+                ?? "APFS"
+            let isFileVault = (dataPlist["FileVault"] as? Bool)
+                ?? (rootPlist["FileVault"] as? Bool)
+                ?? (dataPlist["Encryption"] as? Bool)
+                ?? false
+            let isCoreStorage = (rootPlist["CoreStorageCompositeDisk"] as? Bool) == true
+                || (rootPlist["CoreStorageUUID"] as? String) != nil
+
+            // Resolve real physical whole disk (e.g. disk0 behind synthesized APFS container disk3)
+            var physicalWholeDisk = parentWhole
+            let containerRes = self.runShell("/usr/sbin/diskutil info -plist " + self.shellEscape(parentWhole) + " 2>/dev/null")
+            let containerPlist = self.parsePlistOutput(containerRes.stdout) ?? [:]
+            if let stores = containerPlist["APFSPhysicalStores"] as? [[String: Any]],
+               let firstStore = stores.first?["APFSPhysicalStore"] as? String, !firstStore.isEmpty {
+                let storeInfo = self.parsePlistOutput(self.runShell("/usr/sbin/diskutil info -plist " + self.shellEscape(firstStore) + " 2>/dev/null").stdout) ?? [:]
+                if let physParent = storeInfo["ParentWholeDisk"] as? String, !physParent.isEmpty {
+                    physicalWholeDisk = physParent
+                }
+            } else if containerPlist["SolidState"] == nil {
+                let disk0Info = self.parsePlistOutput(self.runShell("/usr/sbin/diskutil info -plist disk0 2>/dev/null").stdout) ?? [:]
+                if disk0Info["DeviceIdentifier"] != nil {
+                    physicalWholeDisk = "disk0"
+                }
+            }
+
+            let physPlist = self.parsePlistOutput(self.runShell("/usr/sbin/diskutil info -plist " + self.shellEscape(physicalWholeDisk) + " 2>/dev/null").stdout) ?? containerPlist
+            var isSolidState = (physPlist["SolidState"] as? Bool)
+                ?? (containerPlist["SolidState"] as? Bool)
+                ?? (rootPlist["SolidState"] as? Bool)
+                ?? true
+            var protocolLabel = (physPlist["BusProtocol"] as? String)
+                ?? (containerPlist["BusProtocol"] as? String)
+                ?? "Internal"
+            var smartStatus = (physPlist["SMARTStatus"] as? String)
+                ?? (containerPlist["SMARTStatus"] as? String)
+                ?? "Not Reported"
+
+            // Enrich from SPNVMeDataType if needed
+            let nvmeOut = self.runShell("/usr/sbin/system_profiler SPNVMeDataType -json 2>/dev/null")
+            if let nvmeData = nvmeOut.stdout.data(using: .utf8),
+               let nvmeRoot = try? JSONSerialization.jsonObject(with: nvmeData) as? [String: Any],
+               let controllers = nvmeRoot["SPNVMeDataType"] as? [[String: Any]] {
+                for ctrl in controllers {
+                    if let items = ctrl["_items"] as? [[String: Any]], let first = items.first {
+                        isSolidState = true
+                        if protocolLabel == "Internal" || protocolLabel.isEmpty {
+                            protocolLabel = "Apple Fabric / NVMe"
+                        }
+                        if let spSmart = first["smart_status"] as? String, !spSmart.isEmpty {
+                            smartStatus = spSmart
+                        }
+                    }
+                }
+            }
+
+            // DriveDx-style extended telemetry via smartctl (smartmontools) when available
+            var smartctlAvailable = false
+            var healthPct: Int? = nil
+            var wearPct: Int? = nil
+            var tempC: Int? = nil
+            var writtenLabel: String? = nil
+            var powerHours: Int? = nil
+            var sparePct: Int? = nil
+            var mediaErrs: Int? = nil
+            var unsafeShut: Int? = nil
+
+            if let smartBin = self.findSmartctlBinary() {
+                smartctlAvailable = true
+                let sRes = self.runShell(self.shellEscape(smartBin) + " -j -a /dev/" + self.shellEscape(physicalWholeDisk) + " 2>/dev/null")
+                if let sData = sRes.stdout.data(using: .utf8),
+                   let sJson = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] {
+                    if let sStatus = sJson["smart_status"] as? [String: Any], let passed = sStatus["passed"] as? Bool {
+                        smartStatus = passed ? "Verified (SMART Passed)" : "Failing (SMART Error)"
+                    }
+                    if let nvme = sJson["nvme_smart_health_information_log"] as? [String: Any] {
+                        if let pctUsed = nvme["percentage_used"] as? Int {
+                            wearPct = pctUsed
+                            healthPct = max(0, min(100, 100 - pctUsed))
+                        }
+                        if let t = nvme["temperature"] as? Int {
+                            tempC = t
+                        }
+                        if let sp = nvme["available_spare"] as? Int {
+                            sparePct = sp
+                        }
+                        if let hrs = nvme["power_on_hours"] as? Int {
+                            powerHours = hrs
+                        }
+                        if let me = nvme["media_errors"] as? Int {
+                            mediaErrs = me
+                        }
+                        if let us = nvme["unsafe_shutdowns"] as? Int {
+                            unsafeShut = us
+                        }
+                        if let units = nvme["data_units_written"] as? NSNumber {
+                            let bytesWritten = units.doubleValue * 512000.0
+                            let tb = bytesWritten / 1_000_000_000_000.0
+                            if tb >= 1.0 {
+                                writtenLabel = String(format: "%.1f TB", tb)
+                            } else {
+                                let gb = bytesWritten / 1_000_000_000.0
+                                writtenLabel = String(format: "%.0f GB", gb)
+                            }
+                        }
+                    } else {
+                        if let tDict = sJson["temperature"] as? [String: Any], let curT = tDict["current"] as? Int {
+                            tempC = curT
+                        }
+                        if let pDict = sJson["power_on_time"] as? [String: Any], let hrs = pDict["hours"] as? Int {
+                            powerHours = hrs
+                        }
+                    }
+                }
+            }
+
+            let driveTypeLabel = isSolidState ? "SSD (Solid State)" : "HDD (Rotational)"
+            let timeFmt = DateFormatter()
+            timeFmt.dateFormat = "HH:mm:ss"
+
+            let report = DiskHealthReport(
+                isSolidState: isSolidState,
+                driveTypeLabel: driveTypeLabel,
+                protocolLabel: protocolLabel,
+                fileSystemLabel: fsName,
+                isFileVaultEncrypted: isFileVault,
+                isCoreStorageEncrypted: isCoreStorage,
+                bootDeviceId: bootDeviceId,
+                wholeDiskId: physicalWholeDisk,
+                apfsContainerId: apfsContainerId,
+                smartStatusLabel: smartStatus,
+                smartctlAvailable: smartctlAvailable,
+                healthPercent: healthPct,
+                wearPercent: wearPct,
+                temperatureC: tempC,
+                dataWrittenLabel: writtenLabel,
+                powerOnHours: powerHours,
+                availableSparePercent: sparePct,
+                mediaErrors: mediaErrs,
+                unsafeShutdowns: unsafeShut,
+                trashSizeLabel: trashLabel,
+                trashBytes: trashBytes,
+                collectedAt: timeFmt.string(from: Date())
+            )
+
+            DispatchQueue.main.async {
+                if let diskInfo = diskInfo {
+                    self.diskSpaceInfo = diskInfo
+                }
+                self.diskHealth = report
+                self.isLoadingDiskHealth = false
+            }
+        }
+    }
+
+    func emptyMacTrash() {
+        guard !isEmptyingTrash else { return }
+        let trashSize = diskHealth?.trashSizeLabel ?? "Trash"
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Empty Mac Trash (\(trashSize))?"
+        alert.informativeText = "All files currently in your Trash will be permanently erased to reclaim disk space. This cannot be undone."
+        alert.addButton(withTitle: "Empty Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        isEmptyingTrash = true
+        statusMessage = "Emptying Mac Trash..."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let osa = self.runShell("/usr/bin/osascript -e 'tell application \"Finder\" to empty trash' 2>&1")
+            var ok = (osa.status == 0)
+            if !ok {
+                let trashPath = self.homePath(".Trash")
+                let fm = FileManager.default
+                if let entries = try? fm.contentsOfDirectory(atPath: trashPath) {
+                    var removedAny = true
+                    for e in entries where e != ".DS_Store" {
+                        do {
+                            try fm.removeItem(atPath: trashPath + "/" + e)
+                        } catch {
+                            removedAny = false
+                        }
+                    }
+                    ok = removedAny
+                }
+            }
+            DispatchQueue.main.async {
+                self.isEmptyingTrash = false
+                self.statusMessage = ok
+                    ? "Trash emptied cleanly — refreshing storage metrics."
+                    : "Some locked Trash items could not be removed (try Finder → Empty Trash)."
+                self.loadDiskHealth()
+            }
+        }
+    }
+
+    func runCommandInAppleTerminal(title: String, explanation: String, command: String, confirmBeforeRun: Bool = false) {
+        let safeTitle = title.replacingOccurrences(of: "'", with: "")
+        let safeExplain = explanation.replacingOccurrences(of: "'", with: "")
+        let headerCmd = "clear; printf '\\n====================================================\\n  Xguard — \(safeTitle)\\n====================================================\\n'; printf '%s\\n\\n' '\(safeExplain)'; printf 'Command: %s\\n\\n' '\(command.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let fullShell: String
+        if confirmBeforeRun {
+            fullShell = headerCmd + "; read -r '?Press ENTER to execute (or Ctrl+C to cancel)... '; " + command + "; printf '\\nDone. Return to Xguard and click Refresh All.\\n'"
+        } else {
+            fullShell = headerCmd + "; " + command + "; printf '\\nDone. Return to Xguard and click Refresh All.\\n'"
+        }
+        let escaped = fullShell
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "tell application \"Terminal\"\nactivate\ndo script \"\(escaped)\"\nend tell"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = self?.runShell("/usr/bin/osascript -e " + (self?.shellEscape(script) ?? ""))
+        }
+        statusMessage = "Opened Apple Terminal for: \(title)"
+    }
+
+    func installSmartmontoolsViaTerminal() {
+        runCommandInAppleTerminal(
+            title: "Install smartmontools (SSD SMART Telemetry)",
+            explanation: "Installs Homebrew smartmontools (smartctl) so Xguard can read DriveDx-style SSD wear %, TBW written, temperature, and spare blocks with zero background daemon.",
+            command: "brew install smartmontools",
+            confirmBeforeRun: true
+        )
+    }
+
+    // MARK: - Tranche 2: RAM / Relief & Live System Load
+
+    func loadSystemLoadSnapshot() {
+        guard !isLoadingSystemLoad else { return }
+        isLoadingSystemLoad = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let totalBytes = Double(ProcessInfo.processInfo.physicalMemory)
+            let totalGB = totalBytes / 1_073_741_824.0
+            let coreCount = max(1, ProcessInfo.processInfo.activeProcessorCount)
+
+            // Memory Pressure (1 = Normal, 2 = Warning, 4 = Critical)
+            let pOut = self.runShell("/usr/sbin/sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pressureCode = Int(pOut) ?? 1
+            let pressureLabel: String
+            switch pressureCode {
+            case 4: pressureLabel = "Critical"
+            case 2: pressureLabel = "Warning"
+            default: pressureLabel = "Normal"
+            }
+
+            // Used RAM via vm_stat
+            let vmOut = self.runShell("/usr/bin/vm_stat 2>/dev/null").stdout
+            var pageSize: Double = 16384.0
+            if let rx = try? NSRegularExpression(pattern: "page size of ([0-9]+) bytes", options: []),
+               let m = rx.firstMatch(in: vmOut, range: NSRange(vmOut.startIndex..., in: vmOut)),
+               let r = Range(m.range(at: 1), in: vmOut),
+               let parsedPage = Double(vmOut[r]) {
+                pageSize = parsedPage
+            }
+            let extractVmPages = { (key: String) -> Double in
+                for line in vmOut.components(separatedBy: .newlines) {
+                    if line.hasPrefix(key) {
+                        let digits = line.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+                        return Double(digits) ?? 0
+                    }
+                }
+                return 0
+            }
+            let activePages = extractVmPages("Pages active:")
+            let wiredPages = extractVmPages("Pages wired down:")
+            let compressedPages = extractVmPages("Pages occupied by compressor:")
+            let speculativePages = extractVmPages("Pages speculative:")
+            let usedBytes = (activePages + wiredPages + compressedPages + speculativePages) * pageSize
+            let usedGB = min(totalGB, max(0.0, usedBytes / 1_073_741_824.0))
+            let usedFrac = totalGB > 0 ? min(1.0, max(0.0, usedGB / totalGB)) : 0.0
+
+            // Swap usage via sysctl vm.swapusage
+            let swapRaw = self.runShell("/usr/sbin/sysctl -n vm.swapusage 2>/dev/null").stdout
+            var swapUsedMB: Double = 0
+            var swapLabel = "0 MB"
+            if let rx = try? NSRegularExpression(pattern: "used = ([0-9.]+)([MG])", options: []),
+               let m = rx.firstMatch(in: swapRaw, range: NSRange(swapRaw.startIndex..., in: swapRaw)),
+               let valR = Range(m.range(at: 1), in: swapRaw),
+               let unitR = Range(m.range(at: 2), in: swapRaw),
+               let val = Double(swapRaw[valR]) {
+                let unit = String(swapRaw[unitR])
+                swapUsedMB = (unit == "G") ? (val * 1024.0) : val
+                if swapUsedMB >= 1024.0 {
+                    swapLabel = String(format: "%.2f GB", swapUsedMB / 1024.0)
+                } else {
+                    swapLabel = String(format: "%.0f MB", swapUsedMB)
+                }
+            }
+
+            // Map regular GUI running apps so only safe user apps can be Quit
+            let myBundleId = Bundle.main.bundleIdentifier ?? "com.sequoia.depguard"
+            var safeQuitPids = Set<Int32>()
+            var guiAppNames: [Int32: String] = [:]
+            for app in NSWorkspace.shared.runningApplications {
+                if app.activationPolicy == .regular {
+                    let bid = app.bundleIdentifier ?? ""
+                    if bid != "com.apple.finder" && bid != myBundleId {
+                        safeQuitPids.insert(app.processIdentifier)
+                    }
+                    if let localized = app.localizedName, !localized.isEmpty {
+                        guiAppNames[app.processIdentifier] = localized
+                    }
+                }
+            }
+
+            // Top processes by CPU
+            let psOut = self.runShell("/bin/ps -Arcwwwxo pid=,pcpu=,rss=,comm= 2>/dev/null").stdout
+            var totalCpuSum: Double = 0
+            var topList: [SystemProcessEntry] = []
+            for rawLine in psOut.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty else { continue }
+                let parts = line.split(maxSplits: 3, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+                guard parts.count >= 4,
+                      let pid = Int32(parts[0]),
+                      let cpu = Double(parts[1]),
+                      let rssKB = Double(parts[2]) else { continue }
+                totalCpuSum += cpu
+                if topList.count < 5 {
+                    let rawComm = String(parts[3]).trimmingCharacters(in: .whitespaces)
+                    let baseName = guiAppNames[pid] ?? URL(fileURLWithPath: rawComm).lastPathComponent
+                    if baseName == "ps" || baseName == "zsh" { continue }
+                    topList.append(SystemProcessEntry(
+                        id: "proc:\(pid)",
+                        pid: pid,
+                        name: baseName,
+                        cpuPercent: cpu,
+                        memoryMB: rssKB / 1024.0,
+                        canQuitSafely: safeQuitPids.contains(pid)
+                    ))
+                }
+            }
+
+            let normalizedCpu = min(100.0, max(0.0, totalCpuSum / Double(coreCount)))
+            let tf = DateFormatter()
+            tf.dateFormat = "HH:mm:ss"
+
+            let snap = SystemLoadSnapshot(
+                cpuTotalPercent: normalizedCpu,
+                memoryUsedGB: usedGB,
+                memoryTotalGB: totalGB,
+                memoryUsedFraction: usedFrac,
+                swapUsedLabel: swapLabel,
+                swapUsedMB: swapUsedMB,
+                pressureLevel: pressureLabel,
+                topProcesses: topList,
+                collectedAt: tf.string(from: Date())
+            )
+
+            DispatchQueue.main.async {
+                self.systemLoad = snap
+                self.isLoadingSystemLoad = false
+            }
+        }
+    }
+
+    func quitProcessSafely(pid: Int32, name: String) {
+        guard let app = NSRunningApplication(processIdentifier: pid),
+              app.activationPolicy == .regular,
+              app.bundleIdentifier != "com.apple.finder",
+              app.bundleIdentifier != Bundle.main.bundleIdentifier else {
+            statusMessage = "\(name) is a system/background process — manage it in Activity Monitor."
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Quit \(name)?"
+        alert.informativeText = "Sends a normal Quit signal to \(name) so it can save open documents and free up CPU & RAM safely."
+        alert.addButton(withTitle: "Quit \(name)")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        _ = app.terminate()
+        statusMessage = "Requested \(name) to quit — refreshing system load..."
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.loadSystemLoadSnapshot()
+        }
+    }
+
+    func openActivityMonitorTopCPU() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            _ = self.runShell("/usr/bin/defaults write com.apple.ActivityMonitor SelectedTab -int 0")
+            _ = self.runShell("/usr/bin/defaults write com.apple.ActivityMonitor SortColumn -string 'CPUUsage'")
+            _ = self.runShell("/usr/bin/defaults write com.apple.ActivityMonitor SortDirection -int 0")
+            _ = self.runShell("/usr/bin/defaults write com.apple.ActivityMonitor ShowCategory -int 100")
+            DispatchQueue.main.async {
+                let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+                self.statusMessage = "Opened Activity Monitor on CPU tab sorted by highest load."
+            }
+        }
+    }
+
+    func runRamReliefInTerminal(includeDnsFlush: Bool = false) {
+        let cmd = includeDnsFlush
+            ? "sudo purge && dscacheutil -flushcache && sudo killall -HUP mDNSResponder"
+            : "sudo purge"
+        let explain = includeDnsFlush
+            ? "Flushes inactive macOS disk/file caches from RAM (sudo purge) and clears the local DNS resolver cache without closing any of your open applications."
+            : "Flushes inactive macOS disk/file caches from RAM (sudo purge) without closing any of your open applications. Note: macOS naturally re-populates file caches over time — for heavy memory pressure, quitting large unused apps above frees real RAM."
+        runCommandInAppleTerminal(
+            title: includeDnsFlush ? "RAM Relief + DNS Cache Flush" : "RAM Cache Relief (sudo purge)",
+            explanation: explain,
+            command: cmd,
+            confirmBeforeRun: true
+        )
     }
 
     @discardableResult
@@ -6570,7 +7546,7 @@ final class UpdaterViewModel: ObservableObject {
                 var bytes: Int64 = 0
                 var sizeLabel = "CLI / Store"
 
-                if (item.manager == "Sparkle Appcast" || item.manager == "Sparkle + Vendor Cask" || item.manager == "Vendor Website"),
+                if (item.manager == "Sparkle Appcast" || item.manager == "Sparkle + Vendor Cask" || item.manager == "Vendor Website" || item.manager == "GitHub Releases" || item.manager == "Custom Feed"),
                    let dl = item.downloadUrl, let path = item.appPath {
                     sourceTarget = dl
                     bytes = self.fetchHeadContentLength(urlString: dl)
@@ -7745,6 +8721,230 @@ struct DryRunPreviewSheet: View {
     }
 }
 
+struct DiskRepairSheet: View {
+    @ObservedObject var vm: UpdaterViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    private var sheetBg: Color {
+        vm.isNightMode ? Color(red: 0.11, green: 0.12, blue: 0.15) : Color(red: 0.96, green: 0.97, blue: 0.98)
+    }
+    private var cardBg: Color {
+        vm.isNightMode ? Color(red: 0.16, green: 0.17, blue: 0.21) : Color.white
+    }
+    private var borderCol: Color {
+        vm.isNightMode ? Color.white.opacity(0.11) : Color.black.opacity(0.09)
+    }
+
+    private func repairActionRow(title: String, subtitle: String, command: String, confirmBeforeRun: Bool = false, tone: SoftButtonTone = .neutralGrey) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(command)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(vm.isNightMode ? Color(red: 0.56, green: 0.84, blue: 1.0) : Color(red: 0.10, green: 0.36, blue: 0.72))
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Button("Run in Terminal") {
+                vm.runCommandInAppleTerminal(
+                    title: title,
+                    explanation: subtitle,
+                    command: command,
+                    confirmBeforeRun: confirmBeforeRun
+                )
+            }
+            .buttonStyle(SoftActionButtonStyle(tone: tone, isNightMode: vm.isNightMode))
+        }
+        .padding(.vertical, 6)
+    }
+
+    var body: some View {
+        let h = vm.diskHealth
+        let bootDev = h?.bootDeviceId ?? "disk1s1"
+        let wholeDev = h?.wholeDiskId ?? "disk0"
+        let isSSD = h?.isSolidState ?? true
+        let fvText = (h?.isFileVaultEncrypted == true) ? "FileVault ON" : "FileVault OFF"
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: "wrench.and.screwdriver.fill")
+                    .font(.system(size: 24))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Disk Verification & Repair Toolkit")
+                        .font(.headline)
+                    Text("Boot: /dev/\(bootDev) · Physical: /dev/\(wholeDev) · \(isSSD ? "SSD" : "HDD") · \(h?.fileSystemLabel ?? "APFS") · \(fvText)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(16)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Section 1: Basic Commands (HDD & Standard SSD)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("1. Basic Commands (Hard Drives & Standard SSDs)", systemImage: "externaldrive.badge.checkmark")
+                            .font(.subheadline.weight(.bold))
+                        Divider()
+                        repairActionRow(
+                            title: "List All Disks & Partitions",
+                            subtitle: "Displays all physical disks, containers, and volume identifiers before running any repair.",
+                            command: "diskutil list"
+                        )
+                        Divider()
+                        repairActionRow(
+                            title: "Verify Physical Disk Partition Map",
+                            subtitle: "Read-only check of the EFI/GPT partition table on /dev/\(wholeDev).",
+                            command: "diskutil verifyDisk /dev/\(wholeDev)"
+                        )
+                        Divider()
+                        repairActionRow(
+                            title: "Verify Startup Volume",
+                            subtitle: "Read-only filesystem integrity check on Macintosh HD (/). Safe while booted.",
+                            command: "diskutil verifyVolume /"
+                        )
+                        Divider()
+                        repairActionRow(
+                            title: "Repair Volume (Standard)",
+                            subtitle: "Repairs filesystem errors on /dev/\(bootDev). Note: macOS cannot unmount the active boot disk — if errors are found, run this from macOS Recovery.",
+                            command: "diskutil repairVolume /dev/\(bootDev)",
+                            confirmBeforeRun: true,
+                            tone: .lightOrange
+                        )
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(borderCol, lineWidth: 1))
+
+                    // Section 2: Modern SSD (APFS)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("2. Modern SSD Commands (APFS Format)", systemImage: "bolt.horizontal.circle.fill")
+                            .font(.subheadline.weight(.bold))
+                        Divider()
+                        repairActionRow(
+                            title: "Inspect APFS Containers, Snapshots & Space",
+                            subtitle: "Lists APFS containers, synthesized volumes, FileVault status, and purgeable space.",
+                            command: "diskutil apfs list"
+                        )
+                        Divider()
+                        repairActionRow(
+                            title: "Live Read-Only APFS Check (fsck_apfs -n -l)",
+                            subtitle: "Performs a deep live read-only APFS container & snapshot consistency check without modifying data.",
+                            command: "sudo fsck_apfs -n -l /dev/\(bootDev)",
+                            confirmBeforeRun: true,
+                            tone: .lightBlue
+                        )
+                        Divider()
+                        repairActionRow(
+                            title: "Verify APFS Container / Physical SSD",
+                            subtitle: "Checks the APFS container structure and underlying SSD metadata.",
+                            command: "diskutil verifyVolume / && diskutil info /dev/\(wholeDev) | grep -E 'Solid State|SMART|Protocol|TRIM'"
+                        )
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(borderCol, lineWidth: 1))
+
+                    // Section 3: Encrypted Disks (FileVault — APFS & CoreStorage)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("3. Encrypted Disks (FileVault — APFS & CoreStorage)", systemImage: "lock.shield.fill")
+                            .font(.subheadline.weight(.bold))
+                        Text("Encrypted APFS Volume")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+                        Divider()
+                        repairActionRow(
+                            title: "APFS FileVault Status & Crypto Users",
+                            subtitle: "Shows FileVault status and authorized cryptographic users on /dev/\(bootDev).",
+                            command: "fdesetup status && diskutil apfs listCryptoUsers /dev/\(bootDev)"
+                        )
+                        Divider()
+                        repairActionRow(
+                            title: "Unlock Encrypted APFS Volume (Interactive)",
+                            subtitle: "Prompts for your FileVault passphrase to unlock a locked encrypted APFS volume (useful for secondary volumes or Recovery).",
+                            command: "diskutil apfs unlockVolume /dev/\(bootDev)",
+                            confirmBeforeRun: true,
+                            tone: .lightOrange
+                        )
+                        Divider()
+                        repairActionRow(
+                            title: "Verify Encrypted APFS Volume",
+                            subtitle: "Verifies the unlocked encrypted APFS volume /dev/\(bootDev).",
+                            command: "diskutil verifyVolume /dev/\(bootDev)"
+                        )
+
+                        Text("Encrypted CoreStorage Volume (Legacy macOS)")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 8)
+                        Divider()
+                        repairActionRow(
+                            title: "List CoreStorage Logical Volumes & UUIDs",
+                            subtitle: "Displays legacy FileVault CoreStorage Logical Volume Groups and UUIDs.",
+                            command: "diskutil cs list"
+                        )
+                        Divider()
+                        repairActionRow(
+                            title: "Unlock CoreStorage Volume (by UUID)",
+                            subtitle: "Displays CoreStorage UUIDs, then asks you for the UUID and passphrase to unlock it.",
+                            command: "diskutil cs list && read -r '?Enter CoreStorage Volume UUID: ' CS_UUID && diskutil cs unlockVolume \"$CS_UUID\"",
+                            confirmBeforeRun: true,
+                            tone: .lightOrange
+                        )
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(borderCol, lineWidth: 1))
+
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text("Tip: Live verification runs safely inside macOS. If a boot disk repair cannot unmount '/', restart into macOS Recovery (hold Power on Apple Silicon, or ⌘R on Intel) and run First Aid or diskutil repairVolume there.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
+                }
+                .padding(16)
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button {
+                    let url = URL(fileURLWithPath: "/System/Applications/Utilities/Disk Utility.app")
+                    NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+                } label: {
+                    Label("Open Disk Utility", systemImage: "internaldrive")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+
+                Spacer()
+
+                Button("Close") {
+                    dismiss()
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+            }
+            .padding(14)
+        }
+        .frame(minWidth: 560, idealWidth: 680, maxWidth: 780, minHeight: 460, idealHeight: 620)
+        .background(sheetBg)
+    }
+}
+
 struct CenteredWrapLayout: Layout {
     var spacing: CGFloat = 8
     var lineSpacing: CGFloat = 7
@@ -8029,6 +9229,12 @@ struct DashboardView: View {
             } else if item.isPinned {
                 Text("\(item.installedVersion) · Pinned")
                     .foregroundStyle(Color.orange)
+            } else if vm.isVersionSkipped(item) {
+                Text("\(item.installedVersion) · Skipped v\(item.latestVersion)")
+                    .foregroundStyle(Color.orange)
+            } else if vm.isLearnedManualOnly(item) {
+                Text("\(item.installedVersion) · Vendor Managed")
+                    .foregroundStyle(Color.orange)
             } else if item.isOutdated {
                 let sameCore = DepItemCompare.compare(item.installedVersion, item.latestVersion) == 0
                 let leftLabel = sameCore && item.installedBuild != nil ? "\(item.installedVersion) (\(item.installedBuild!))" : item.installedVersion
@@ -8066,11 +9272,67 @@ struct DashboardView: View {
                 }
                 .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
                 .help("Delete leftover stub \(item.appPath ?? item.name) from hard drive")
-            } else {
-                Button(item.isPinned ? "Unpin" : "Skip") {
+            } else if item.isPinned {
+                Button("Unpin") {
                     vm.togglePin(item)
                 }
                 .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .help("Unpin \(item.name) to re-enable updates")
+            } else if vm.isVersionSkipped(item) {
+                Button("Un-skip") {
+                    vm.clearSkippedVersion(item)
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .help("Show v\(item.latestVersion) in Updates Ready again")
+            } else if vm.isLearnedManualOnly(item) {
+                Button("Auto") {
+                    vm.clearManualOnlyApp(item)
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .help("Re-enable Xguard auto-update for \(item.name)")
+            } else if item.isOutdated {
+                Menu {
+                    Button("Skip v\(item.latestVersion) Only") {
+                        vm.skipVersion(item)
+                    }
+                    Button("Vendor Managed (Remove from Updates)") {
+                        vm.markVendorOnly(item)
+                    }
+                    Button("Pin App (Never Auto-Update)") {
+                        vm.togglePin(item)
+                    }
+                    Divider()
+                    Button(vm.customWatchFeed(for: item) != nil ? "Edit Watch Feed…" : "Watch GitHub / RSS Feed…") {
+                        vm.promptCustomWatchFeed(for: item)
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("Skip")
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(vm.isNightMode ? Color(white: 0.90) : Color(white: 0.22))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(vm.isNightMode ? Color.white.opacity(0.09) : Color.black.opacity(0.06))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(vm.isNightMode ? Color.white.opacity(0.14) : Color.black.opacity(0.12), lineWidth: 1)
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Skip this version, mark Vendor Managed, pin app, or attach a custom GitHub/RSS feed")
+            } else {
+                Button("Pin") {
+                    vm.togglePin(item)
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                .help("Pin \(item.name) to exclude it from automatic updates")
             }
 
             if vm.canShowUpdateButton(item) {
@@ -8183,10 +9445,34 @@ struct DashboardView: View {
         .padding(.vertical, 8)
         .background(index % 2 == 0 ? bodyBg : rowEvenBg)
         .contextMenu {
-            if vm.isLearnedManualOnly(item) {
-                Button("Retry Auto-Update with Xguard") {
-                    vm.clearManualOnlyApp(item)
+            if item.brokenReason == nil {
+                if item.isOutdated && !vm.isVersionSkipped(item) {
+                    Button("Skip v\(item.latestVersion) Only") {
+                        vm.skipVersion(item)
+                    }
+                } else if vm.isVersionSkipped(item) {
+                    Button("Un-skip v\(item.latestVersion)") {
+                        vm.clearSkippedVersion(item)
+                    }
                 }
+                if vm.isLearnedManualOnly(item) {
+                    Button("Re-enable Auto-Update with Xguard") {
+                        vm.clearManualOnlyApp(item)
+                    }
+                } else {
+                    Button("Mark Vendor Managed (Remove from Updates)") {
+                        vm.markVendorOnly(item)
+                    }
+                }
+                Button(item.isPinned ? "Unpin App" : "Pin App (Never Auto-Update)") {
+                    vm.togglePin(item)
+                }
+                if item.appPath != nil {
+                    Button(vm.customWatchFeed(for: item) != nil ? "Edit Custom GitHub / RSS Feed…" : "Watch GitHub / RSS Feed…") {
+                        vm.promptCustomWatchFeed(for: item)
+                    }
+                }
+                Divider()
             }
             if item.appPath != nil && item.brokenReason == nil {
                 Button("Inspect Security X-Ray…") {
@@ -8986,15 +10272,6 @@ struct DashboardView: View {
                         .font(.subheadline.weight(.bold))
                 }
 
-                Button {
-                    vm.loadStartupApps()
-                } label: {
-                    Label(vm.isLoadingStartupApps ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                .disabled(vm.isLoadingStartupApps || vm.activeStartupId != nil)
-                .help("Re-scan Login Items and user RunAtLoad agents")
-
                 Button("Startup Settings…") {
                     if let u = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
                         NSWorkspace.shared.open(u)
@@ -9468,14 +10745,6 @@ struct DashboardView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Button {
-                        vm.loadPowerStatus()
-                    } label: {
-                        Label(vm.isLoadingPower ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                    .disabled(vm.isLoadingPower || vm.isApplyingPower)
-
                     if vm.hasPendingPowerChanges {
                         Button {
                             vm.discardPowerChanges()
@@ -9866,15 +11135,6 @@ struct DashboardView: View {
                     }
 
                     Button {
-                        vm.loadMacSpecs()
-                        vm.loadStartupApps()
-                    } label: {
-                        Label((vm.isLoadingMacSpecs || vm.isLoadingStartupApps) ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                    .disabled(vm.isLoadingMacSpecs || vm.isLoadingStartupApps)
-
-                    Button {
                         vm.copyMacSpecsToClipboard()
                     } label: {
                         Label("Copy Specs", systemImage: "doc.on.doc")
@@ -9924,6 +11184,7 @@ struct DashboardView: View {
 
                         VStack(alignment: .leading, spacing: 12) {
                             startupAppsCard
+                            systemLoadAndReliefCard
                         }
                         .frame(width: min(max(width * 0.41, 310), 430), alignment: .topLeading)
                     }
@@ -9934,11 +11195,154 @@ struct DashboardView: View {
                             .fill(dividerColor)
                             .frame(height: 1)
                         startupAppsCard
+                        systemLoadAndReliefCard
                     }
                 }
             }
             .padding(20)
         }
+    }
+
+    @ViewBuilder
+    private var systemLoadAndReliefCard: some View {
+        let snap = vm.systemLoad
+        let pressureColor: Color = {
+            switch snap?.pressureLevel {
+            case "Critical": return .red
+            case "Warning": return .orange
+            default: return .green
+            }
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .foregroundStyle(pressureColor)
+                Text("RAM / Relief & System Load")
+                    .font(.subheadline.weight(.bold))
+                Spacer()
+                if let snap = snap {
+                    Text(snap.pressureLevel)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(pressureColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(pressureColor.opacity(0.15)))
+                }
+            }
+
+            Rectangle().fill(dividerColor.opacity(0.75)).frame(height: 1)
+
+            if vm.isLoadingSystemLoad && snap == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Measuring live CPU, RAM pressure & heaviest apps...")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 6)
+            } else if let snap = snap {
+                VStack(alignment: .leading, spacing: 8) {
+                    // RAM & CPU Live Bars
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Memory: \(String(format: "%.1f", snap.memoryUsedGB)) / \(String(format: "%.0f", snap.memoryTotalGB)) GB")
+                                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                            Spacer()
+                            Text("Swap: \(snap.swapUsedLabel) · CPU: \(String(format: "%.0f%%", snap.cpuTotalPercent))")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        GeometryReader { geo in
+                            let w = max(geo.size.width, 1)
+                            let fillW = max(w * CGFloat(min(1.0, max(0.04, snap.memoryUsedFraction))), 8)
+                            ZStack(alignment: .leading) {
+                                Capsule(style: .continuous)
+                                    .fill(vm.isNightMode ? Color.white.opacity(0.09) : Color.black.opacity(0.07))
+                                Capsule(style: .continuous)
+                                    .fill(pressureColor.opacity(0.85))
+                                    .frame(width: fillW)
+                            }
+                            .clipShape(Capsule(style: .continuous))
+                        }
+                        .frame(height: 7)
+                    }
+
+                    if !snap.topProcesses.isEmpty {
+                        Text("Top Active Processes (CPU / RAM)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(snap.topProcesses.enumerated()), id: \.element.id) { idx, proc in
+                                HStack(spacing: 8) {
+                                    Text(proc.name)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Text(String(format: "%.1f%%", proc.cpuPercent))
+                                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                        .foregroundStyle(proc.cpuPercent >= 50 ? Color.orange : Color.secondary)
+                                    Text(proc.memoryMB >= 1024
+                                        ? String(format: "%.1f GB", proc.memoryMB / 1024.0)
+                                        : String(format: "%.0f MB", proc.memoryMB))
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 54, alignment: .trailing)
+                                    if proc.canQuitSafely {
+                                        Button("Quit") {
+                                            vm.quitProcessSafely(pid: proc.pid, name: proc.name)
+                                        }
+                                        .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                                        .help("Safely ask \(proc.name) to quit and release CPU/RAM")
+                                    }
+                                }
+                                .padding(.vertical, 5)
+                                if idx < snap.topProcesses.count - 1 {
+                                    Rectangle().fill(dividerColor.opacity(0.45)).frame(height: 1)
+                                }
+                            }
+                        }
+                    }
+
+                    CenteredWrapLayout(spacing: 7, lineSpacing: 6) {
+                        Button {
+                            vm.openActivityMonitorTopCPU()
+                        } label: {
+                            Label("Activity Monitor (Top CPU)", systemImage: "cpu")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                        .help("Open macOS Activity Monitor directly on the CPU tab sorted by highest load")
+
+                        Button {
+                            vm.runRamReliefInTerminal(includeDnsFlush: false)
+                        } label: {
+                            Label("RAM Relief", systemImage: "memorychip")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
+                        .help("Open Terminal with explanation and flush inactive disk caches via sudo purge")
+
+                        Button {
+                            vm.runRamReliefInTerminal(includeDnsFlush: true)
+                        } label: {
+                            Label("RAM + DNS Flush", systemImage: "network")
+                        }
+                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                        .help("Flush inactive file caches (sudo purge) and clear macOS DNS cache in Terminal")
+                    }
+                    .padding(.top, 2)
+                }
+            } else {
+                Text("Click Refresh All in the top bar to load live CPU & RAM pressure metrics.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -10267,20 +11671,11 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Backups & APFS Local Snapshots")
                     .font(.headline)
-                Text("Restore previous .app versions or reclaim space from local Time Machine & APFS snapshots — both visible below.")
+                Text("Restore previous .app versions, monitor SSD SMART health, or reclaim space from Trash & APFS snapshots.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
-
-            Button {
-                vm.loadBackups()
-                vm.loadApfsSnapshots()
-            } label: {
-                Label((vm.isLoadingBackups || vm.isLoadingSnapshots) ? "Scanning..." : "Refresh All", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-            .disabled(vm.isLoadingBackups || vm.isLoadingSnapshots || vm.isRestoringBackup || vm.isDeletingSnapshot)
         }
     }
 
@@ -10352,14 +11747,6 @@ struct DashboardView: View {
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: vm.autoPruneBackups ? .lightGreen : .neutralGrey, isNightMode: vm.isNightMode))
                         .help("Automatically keep only the newest 2 backups per app to save SSD space")
-
-                        Button {
-                            vm.loadBackups()
-                        } label: {
-                            Label(vm.isLoadingBackups ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                        .disabled(vm.isLoadingBackups || vm.isRestoringBackup)
 
                         Button {
                             confirmDeleteAllBackups(count: vm.backupItems.count)
@@ -10455,14 +11842,6 @@ struct DashboardView: View {
                     }
                     let apfsActions = HStack(spacing: 7) {
                         Button {
-                            vm.loadApfsSnapshots()
-                        } label: {
-                            Label(vm.isLoadingSnapshots ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                        .disabled(vm.isLoadingSnapshots || vm.isDeletingSnapshot)
-
-                        Button {
                             confirmDeleteAllSnapshots(count: deletableCount)
                         } label: {
                             Label(vm.isDeletingSnapshot ? "Deleting..." : "Delete All (\(deletableCount))", systemImage: "trash")
@@ -10538,13 +11917,34 @@ struct DashboardView: View {
             }
         }()
         let accentStatusColor: Color = disk.usedFraction >= 0.90 ? .red : (disk.usedFraction >= 0.75 ? .orange : .green)
+        let h = vm.diskHealth
+        let smartOk = (h?.smartStatusLabel.lowercased().contains("verif") == true) || (h?.smartStatusLabel.lowercased().contains("pass") == true)
+        let smartFail = (h?.smartStatusLabel.lowercased().contains("fail") == true) || ((h?.mediaErrors ?? 0) > 0)
+        let smartColor: Color = smartFail ? .red : (smartOk ? .green : .secondary)
 
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: "externaldrive.fill")
+            HStack(spacing: 8) {
+                Image(systemName: (h?.isSolidState ?? true) ? "internaldrive.fill" : "externaldrive.fill")
                     .foregroundStyle(accentStatusColor)
                 Text("\(disk.volumeName) Storage")
                     .font(.subheadline.weight(.bold))
+                if let h = h {
+                    Text(h.isSolidState ? "SSD" : "HDD")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(h.isSolidState ? Color.accentColor : Color.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill((h.isSolidState ? Color.accentColor : Color.orange).opacity(0.14)))
+                    Text("\(h.fileSystemLabel) · \(h.protocolLabel)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if h.isFileVaultEncrypted {
+                        Label("FileVault", systemImage: "lock.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.green)
+                    }
+                }
                 Spacer()
                 Text("\(disk.percentLabel) used · \(disk.availableLabel) free")
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
@@ -10575,6 +11975,111 @@ struct DashboardView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
+
+            // DriveDx-style SMART Health Telemetry Strip
+            Rectangle().fill(dividerColor.opacity(0.6)).frame(height: 1)
+
+            if let h = h {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: smartFail ? "exclamationmark.triangle.fill" : "heart.text.square.fill")
+                            .foregroundStyle(smartColor)
+                        Text("\(h.driveTypeLabel) · SMART: \(h.smartStatusLabel)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(smartColor)
+                        Spacer()
+                        Text("/dev/\(h.wholeDiskId)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if h.smartctlAvailable {
+                        HStack(spacing: 14) {
+                            if let hp = h.healthPercent {
+                                let hpColor: Color = hp >= 80 ? .green : (hp >= 50 ? .orange : .red)
+                                Label("Health \(hp)%", systemImage: "waveform.path.ecg")
+                                    .font(.system(.caption2, design: .monospaced).weight(.bold))
+                                    .foregroundStyle(hpColor)
+                            }
+                            if let wear = h.wearPercent {
+                                Text("Wear \(wear)%")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let temp = h.temperatureC {
+                                let tColor: Color = temp >= 65 ? .red : (temp >= 55 ? .orange : .secondary)
+                                Text("\(temp)°C")
+                                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                    .foregroundStyle(tColor)
+                            }
+                            if let tbw = h.dataWrittenLabel {
+                                Text("Written: \(tbw)")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let hrs = h.powerOnHours {
+                                Text("\(hrs)h ON")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let sp = h.availableSparePercent {
+                                Text("Spare \(sp)%")
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(sp < 20 ? Color.red : Color.secondary)
+                            }
+                            Spacer()
+                        }
+                        if let errs = h.mediaErrors, errs > 0 {
+                            Label("WARNING: \(errs) SSD media integrity error(s) detected — back up your Mac immediately!", systemImage: "exclamationmark.octagon.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.red)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Text("Basic macOS SMART active. Install smartmontools (smartctl) for DriveDx-style SSD wear %, TBW & temperature.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Enable Full SMART…") {
+                                vm.installSmartmontoolsViaTerminal()
+                            }
+                            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
+                            .help("Install smartmontools via Homebrew in Terminal to unlock full NVMe/SSD wear & temperature metrics")
+                        }
+                    }
+                }
+            } else if vm.isLoadingDiskHealth {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Inspecting SSD/HDD type & SMART health...")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // Action Bar: Empty Trash & Disk Repair Toolkit
+            HStack(spacing: 8) {
+                Button {
+                    vm.emptyMacTrash()
+                } label: {
+                    let tLabel = vm.diskHealth.map { $0.trashBytes > 0 ? "Empty Trash (\($0.trashSizeLabel))" : "Trash Empty" } ?? "Empty Trash"
+                    Label(vm.isEmptyingTrash ? "Emptying..." : tLabel, systemImage: "trash.fill")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: (vm.diskHealth?.trashBytes ?? 0) > 0 ? .lightOrange : .neutralGrey, isNightMode: vm.isNightMode))
+                .disabled(vm.isEmptyingTrash || (vm.diskHealth?.trashBytes == 0))
+                .help("Permanently empty ~/.Trash to immediately reclaim disk space")
+
+                Button {
+                    vm.showDiskRepairSheet = true
+                } label: {
+                    Label("Repair…", systemImage: "wrench.and.screwdriver")
+                }
+                .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
+                .help("Open Disk Verification & Repair Toolkit (HDD/SSD, APFS, and FileVault APFS/CoreStorage commands)")
+
+                Spacer()
+            }
+            .padding(.top, 2)
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
@@ -10651,14 +12156,6 @@ struct DashboardView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
-
-            Button {
-                vm.loadLaunchAgents()
-            } label: {
-                Label(vm.isLoadingAgents ? "Scanning..." : "Refresh", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-            .disabled(vm.isLoadingAgents || vm.activeAgentId != nil)
         }
     }
 
@@ -11128,13 +12625,13 @@ struct DashboardView: View {
             .help(vm.isNightMode ? "Switch to Day Mode (light appearance)" : "Switch to Night Mode (dark appearance)")
 
             Button {
-                vm.scanDependencies(forceRefresh: true)
+                vm.refreshAllModules()
             } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
+                Label(vm.isRefreshingAny ? "Refreshing..." : "Refresh All", systemImage: "arrow.clockwise")
             }
             .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-            .disabled(vm.isScanning || vm.isUpdating)
-            .help("Empty caches and re-scan /Applications & update feeds")
+            .disabled(vm.isRefreshingAny || vm.isUpdating)
+            .help("Refresh all Xguard modules (Apps, My Mac, RAM/CPU Load, Backups, SSD SMART, Agents & Battery) (⌘R)")
 
             Button {
                 vm.showCubeFace(.power, toggleIfSame: true)
@@ -11309,6 +12806,9 @@ struct DashboardView: View {
         .sheet(item: $vm.dryRunPlan) { plan in
             DryRunPreviewSheet(vm: vm, plan: plan)
         }
+        .sheet(isPresented: $vm.showDiskRepairSheet) {
+            DiskRepairSheet(vm: vm)
+        }
         .onReceive(vm.$searchFocusTick.dropFirst()) { _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 isSearchFocused = true
@@ -11449,7 +12949,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildStatusMenu() {
         guard let item = statusItem else { return }
         item.length = NSStatusItem.variableLength
-        let outdated = vm.items.filter { $0.isOutdated && !$0.isPinned }
+        let outdated = vm.items.filter { vm.isEffectivelyOutdated($0) }
         let actionable = vm.items.filter { vm.canAutoUpdate($0) }
 
         if let button = item.button {
@@ -11576,7 +13076,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func refreshUpdates() {
-        vm.scanDependencies(forceRefresh: true)
+        vm.refreshAllModules()
     }
 
     @objc private func runUpdateAll() {
