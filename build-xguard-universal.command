@@ -28,6 +28,7 @@ cat <<'EOF_SWIFT' > "$WORK_DIR/main.swift"
 import AppKit
 import Combine
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import Security
@@ -763,6 +764,8 @@ final class UpdaterViewModel: ObservableObject {
     @Published var showAppManagementPrompt: Bool = false
     @Published var appManagementConfirmed: Bool = UserDefaults.standard.bool(forKey: "XguardAppManagementPromptDone")
     @Published var appManagementWarningNote: String? = nil
+    @Published var isCheckingAppManagement: Bool = false
+    @Published var appManagementLiveCheckMessage: String? = nil
     @Published var isCompactHeader: Bool = UserDefaults.standard.bool(forKey: "XguardCompactHeader")
     @Published var appSortMode: AppSortMode = {
         if let raw = UserDefaults.standard.string(forKey: "XguardAppSortMode"),
@@ -809,6 +812,7 @@ final class UpdaterViewModel: ObservableObject {
     @Published var activeStartupId: String? = nil
     @Published var startupStatusNote: String? = nil
     @Published var auditStatusNote: String? = nil
+    @Published var isExportingAudit: Bool = false
     @Published var manualOnlyReasons: [String: String] = (UserDefaults.standard.dictionary(forKey: "XguardManualOnlyAppsV1") as? [String: String]) ?? [:]
     @Published var manualOnlyUrls: [String: String] = (UserDefaults.standard.dictionary(forKey: "XguardManualOnlyUrlsV1") as? [String: String]) ?? [:]
 
@@ -820,6 +824,7 @@ final class UpdaterViewModel: ObservableObject {
     private let appSortModeStorageKey = "XguardAppSortMode"
     private let sortOutdatedFirstStorageKey = "XguardSortOutdatedFirst"
     private let appMgmtPromptDoneKey = "XguardAppManagementPromptDone"
+    private let appMgmtBinaryHashKey = "XguardAppManagementBinaryHash"
     private let extractorRevisionKey = "XguardExtractorRevision"
     private let pinnedTeamsStorageKey = "XguardPinnedTeamIDs"
     private let disabledLoginItemsKey = "XguardDisabledLoginItemsV1"
@@ -961,30 +966,165 @@ final class UpdaterViewModel: ObservableObject {
         searchFocusTick += 1
     }
 
+    private enum AppManagementProbeResult {
+        case granted
+        case denied
+        case indeterminate
+    }
+
     func openAppManagementSettings() {
-        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
-            NSWorkspace.shared.open(u)
+        let urls: [String] = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 13
+            ? [
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AppBundles",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"
+            ]
+            : [
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"
+            ]
+        for raw in urls {
+            if let u = URL(string: raw), NSWorkspace.shared.open(u) {
+                return
+            }
+        }
+    }
+
+    private func currentExecutableFingerprint() -> String {
+        guard let execPath = Bundle.main.executablePath else {
+            return Bundle.main.bundlePath
+        }
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: execPath)) {
+            let digest = SHA256.hash(data: data)
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: execPath),
+           let sz = attrs[.size] as? NSNumber,
+           let mdate = attrs[.modificationDate] as? Date {
+            return "\(execPath)|\(sz.int64Value)|\(Int(mdate.timeIntervalSince1970))"
+        }
+        return execPath
+    }
+
+    private func probeAppManagementPermission() -> AppManagementProbeResult {
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 13 {
+            return .granted
+        }
+        let fm = FileManager.default
+        let myBundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        let myBundleId = Bundle.main.bundleIdentifier ?? "com.sequoia.depguard"
+        let myUid = Darwin.getuid()
+        let searchDirs = ["/Applications", NSHomeDirectory() + "/Applications"]
+
+        for dir in searchDirs {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for entry in entries.sorted() where entry.hasSuffix(".app") {
+                let appPath = (dir as NSString).appendingPathComponent(entry)
+                let stdAppPath = URL(fileURLWithPath: appPath).standardizedFileURL.path
+                if stdAppPath == myBundlePath { continue }
+                if entry.caseInsensitiveCompare("Xguard.app") == .orderedSame { continue }
+
+                let plistPath = (appPath as NSString).appendingPathComponent("Contents/Info.plist")
+                if let dict = NSDictionary(contentsOfFile: plistPath),
+                   let bid = dict["CFBundleIdentifier"] as? String,
+                   (bid.hasPrefix("com.apple.") || bid == myBundleId) {
+                    continue
+                }
+
+                var st = Darwin.stat()
+                guard Darwin.lstat(plistPath, &st) == 0 else { continue }
+                guard (st.st_mode & S_IFMT) == S_IFREG else { continue }
+                guard st.st_uid == myUid, (st.st_mode & S_IWUSR) != 0 else { continue }
+
+                // Non-destructive write-intent probe: no O_TRUNC, no O_CREAT, zero bytes written.
+                // POSIX permissions already verified above, so EPERM comes strictly from macOS App Management TCC.
+                let fd = Darwin.open(plistPath, O_WRONLY | O_NONBLOCK)
+                if fd >= 0 {
+                    Darwin.close(fd)
+                    return .granted
+                }
+                let err = Darwin.errno
+                if err == EPERM {
+                    return .denied
+                }
+            }
+        }
+        return .indeterminate
+    }
+
+    func verifyAppManagementPermission(presentSheetIfMissing: Bool, initiatedByUser: Bool = false) {
+        if isCheckingAppManagement { return }
+        isCheckingAppManagement = true
+        if initiatedByUser {
+            appManagementLiveCheckMessage = nil
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let probe = self.probeAppManagementPermission()
+            let fingerprint = self.currentExecutableFingerprint()
+            let savedHash = UserDefaults.standard.string(forKey: self.appMgmtBinaryHashKey)
+            let savedDone = UserDefaults.standard.bool(forKey: self.appMgmtPromptDoneKey)
+
+            DispatchQueue.main.async {
+                self.isCheckingAppManagement = false
+                switch probe {
+                case .granted:
+                    self.appManagementConfirmed = true
+                    self.appManagementWarningNote = nil
+                    self.appManagementLiveCheckMessage = nil
+                    UserDefaults.standard.set(true, forKey: self.appMgmtPromptDoneKey)
+                    UserDefaults.standard.set(fingerprint, forKey: self.appMgmtBinaryHashKey)
+                    if self.showAppManagementPrompt {
+                        self.showAppManagementPrompt = false
+                    }
+                case .denied:
+                    self.appManagementConfirmed = false
+                    UserDefaults.standard.set(false, forKey: self.appMgmtPromptDoneKey)
+                    UserDefaults.standard.removeObject(forKey: self.appMgmtBinaryHashKey)
+                    self.appManagementWarningNote = "Xguard is not authorized in Privacy & Security → App Management — enable it for 0-prompt updates & rollback."
+                    if initiatedByUser {
+                        self.appManagementLiveCheckMessage = "macOS is still blocking App Management for this Xguard build. Flip Xguard ON in Privacy & Security → App Management (if you reinstalled Xguard, select the old Xguard entry, remove it with '−', then add /Applications/Xguard.app with '+')."
+                    }
+                    if presentSheetIfMissing && !self.showAppManagementPrompt {
+                        self.showAppManagementPrompt = true
+                    }
+                case .indeterminate:
+                    if initiatedByUser {
+                        self.appManagementConfirmed = true
+                        self.appManagementWarningNote = nil
+                        self.appManagementLiveCheckMessage = nil
+                        UserDefaults.standard.set(true, forKey: self.appMgmtPromptDoneKey)
+                        UserDefaults.standard.set(fingerprint, forKey: self.appMgmtBinaryHashKey)
+                        self.showAppManagementPrompt = false
+                    } else if !savedDone || savedHash != fingerprint {
+                        self.appManagementConfirmed = false
+                        UserDefaults.standard.set(false, forKey: self.appMgmtPromptDoneKey)
+                        self.appManagementWarningNote = nil
+                        if presentSheetIfMissing && !self.showAppManagementPrompt {
+                            self.showAppManagementPrompt = true
+                        }
+                    } else {
+                        self.appManagementConfirmed = true
+                        self.appManagementWarningNote = nil
+                    }
+                }
+            }
         }
     }
 
     func maybePresentAppManagementOnboarding() {
         guard !hasCheckedAppMgmtOnboarding else { return }
         hasCheckedAppMgmtOnboarding = true
-        guard !appManagementConfirmed else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-            guard let self = self else { return }
-            if !self.appManagementConfirmed {
-                self.showAppManagementPrompt = true
-            }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.verifyAppManagementPermission(presentSheetIfMissing: true, initiatedByUser: false)
         }
     }
 
     func dismissAppManagementPrompt(markDone: Bool) {
         if markDone {
-            UserDefaults.standard.set(true, forKey: appMgmtPromptDoneKey)
-            appManagementConfirmed = true
-            appManagementWarningNote = nil
+            verifyAppManagementPermission(presentSheetIfMissing: true, initiatedByUser: true)
+            return
         }
+        appManagementLiveCheckMessage = nil
         showAppManagementPrompt = false
     }
 
@@ -994,6 +1134,7 @@ final class UpdaterViewModel: ObservableObject {
         DispatchQueue.main.async {
             self.appManagementConfirmed = false
             UserDefaults.standard.set(false, forKey: self.appMgmtPromptDoneKey)
+            UserDefaults.standard.removeObject(forKey: self.appMgmtBinaryHashKey)
             self.appManagementWarningNote = "macOS blocked editing an app bundle — enable Xguard under Privacy & Security → App Management."
             if !self.showAppManagementPrompt {
                 self.showAppManagementPrompt = true
@@ -1090,6 +1231,7 @@ final class UpdaterViewModel: ObservableObject {
                     if !self.isLoadingPower { self.loadPowerStatus() }
                 } else if face == .audit {
                     self.refreshSystemIndicators()
+                    if self.macSpecs == nil && !self.isLoadingMacSpecs { self.loadMacSpecs() }
                     if !self.isLoadingAgents { self.loadLaunchAgents() }
                     if !self.isLoadingStartupApps { self.loadStartupApps() }
                 }
@@ -4901,214 +5043,752 @@ final class UpdaterViewModel: ObservableObject {
         "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 
-    func exportSecurityAudit(asCSV: Bool) {
+    private struct MemorySlotSnapshot {
+        let totalGB: Int
+        let summary: String
+        let totalSlots: Int
+        let usedSlots: Int
+        let slots: [[String: String]]
+    }
+
+    private func collectMemorySlotSnapshot() -> MemorySlotSnapshot {
+        let memBytes = ProcessInfo.processInfo.physicalMemory
+        let memGb = Int(round(Double(memBytes) / 1_073_741_824.0))
+        let spMem = self.runShell("/usr/sbin/system_profiler SPMemoryDataType 2>/dev/null || true").stdout
+
+        var slots: [[String: String]] = []
+        var curSlotName: String? = nil
+        var curSlotInfo: [String: String] = [:]
+        var unifiedType = ""
+        var unifiedMfg = ""
+
+        func flushSlot() {
+            if let name = curSlotName {
+                var entry = curSlotInfo
+                entry["slot"] = name
+                slots.append(entry)
+            }
+            curSlotName = nil
+            curSlotInfo = [:]
+        }
+
+        for rawLine in spMem.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasSuffix(":") && !line.contains(": ") {
+                let header = String(line.dropLast()).trimmingCharacters(in: .whitespaces)
+                if header.contains("DIMM") || header.contains("BANK") || header.hasPrefix("Slot ") {
+                    flushSlot()
+                    curSlotName = header
+                }
+                continue
+            }
+            if let colon = line.firstIndex(of: ":") {
+                let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+                let val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                if curSlotName != nil {
+                    if ["Size", "Type", "Speed", "Status", "Manufacturer"].contains(key) {
+                        curSlotInfo[key.lowercased()] = val
+                    }
+                } else {
+                    if key == "Type" && unifiedType.isEmpty { unifiedType = val }
+                    else if key == "Manufacturer" && unifiedMfg.isEmpty { unifiedMfg = val }
+                }
+            }
+        }
+        flushSlot()
+
+        if !slots.isEmpty {
+            let used = slots.filter {
+                let sz = ($0["size"] ?? "").lowercased()
+                return !sz.isEmpty && sz != "empty" && sz != "0" && sz != "0 kb"
+            }
+            let usedDesc = used.map { s -> String in
+                let nm = s["slot"] ?? "Slot"
+                let sz = s["size"] ?? ""
+                let tp = s["type"] ?? ""
+                let sp = s["speed"] ?? ""
+                return [nm, sz, tp, sp].filter { !$0.isEmpty && $0.lowercased() != "empty" }.joined(separator: " ")
+            }.joined(separator: "; ")
+            let summary = usedDesc.isEmpty
+                ? "\(memGb) GB (\(used.count)/\(slots.count) slots used)"
+                : "\(memGb) GB (\(used.count)/\(slots.count) slots used: \(usedDesc))"
+            return MemorySlotSnapshot(totalGB: memGb, summary: summary, totalSlots: slots.count, usedSlots: used.count, slots: slots)
+        }
+
+        var parts: [String] = ["\(memGb) GB"]
+        if !unifiedType.isEmpty {
+            parts.append("Unified \(unifiedType)")
+        } else {
+            parts.append("Unified / Physical RAM")
+        }
+        if !unifiedMfg.isEmpty {
+            parts.append("(\(unifiedMfg), SoC integrated)")
+        } else {
+            #if arch(arm64)
+            parts.append("(SoC integrated — no DIMM slots)")
+            #endif
+        }
+        return MemorySlotSnapshot(totalGB: memGb, summary: parts.joined(separator: " "), totalSlots: 0, usedSlots: 0, slots: [])
+    }
+
+    private func collectNetworkIpDetails() -> (primaryIp: String, summary: String, interfaces: [[String: String]]) {
+        let portOut = self.runShell("/usr/sbin/networksetup -listallhardwareports 2>/dev/null || true").stdout
+        var deviceToPort: [String: String] = [:]
+        var currentPort = ""
+        for rawLine in portOut.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Hardware Port:") {
+                currentPort = line.replacingOccurrences(of: "Hardware Port:", with: "").trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("Device:") {
+                let dev = line.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
+                if !dev.isEmpty && !currentPort.isEmpty {
+                    deviceToPort[dev] = currentPort
+                }
+            }
+        }
+
+        var interfaces: [[String: String]] = []
+        var candidates = Array(deviceToPort.keys).sorted()
+        for fallbackDev in ["en0", "en1", "en2", "en3", "en4"] where !candidates.contains(fallbackDev) {
+            candidates.append(fallbackDev)
+        }
+        for dev in candidates {
+            let ip = self.runShell("/usr/sbin/ipconfig getifaddr \(dev) 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ip.isEmpty {
+                interfaces.append([
+                    "interface": dev,
+                    "port": deviceToPort[dev] ?? "Network",
+                    "ipv4": ip
+                ])
+            }
+        }
+
+        let primary = interfaces.first?["ipv4"] ?? "Offline / Local"
+        let summary = interfaces.isEmpty
+            ? "Offline / Local"
+            : interfaces.map { "\($0["ipv4"] ?? "") (\($0["interface"] ?? "") · \($0["port"] ?? "Network"))" }.joined(separator: " | ")
+        return (primary, summary, interfaces)
+    }
+
+    private func collectRecentErrorLogs() -> (consoleErrors: [String], crashReports: [[String: String]], xguardErrors: [String]) {
+        // 1. Recent macOS Unified Log / Console errors & faults (last 30 min, 5s hard timeout)
+        let logCmd = "/usr/bin/perl -e 'alarm 5; exec @ARGV' /usr/bin/log show --last 30m --style compact --predicate 'messageType == 16 OR messageType == 17' 2>/dev/null | tail -n 55 || true"
+        let rawConsole = self.runShell(logCmd).stdout
+        var consoleErrors: [String] = []
+        for rawLine in rawConsole.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("Filtering the log data") || line.hasPrefix("Timestamp ") { continue }
+            consoleErrors.append(line)
+        }
+        if consoleErrors.count > 50 {
+            consoleErrors = Array(consoleErrors.suffix(50))
+        }
+
+        // 2. Recent Crash / Diagnostic Reports (last 7 days)
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-7 * 86400)
+        let isoFmt = ISO8601DateFormatter()
+        let reportDirs = [
+            NSHomeDirectory() + "/Library/Logs/DiagnosticReports",
+            "/Library/Logs/DiagnosticReports"
+        ]
+        var crashTuples: [(Date, [String: String])] = []
+        for dir in reportDirs {
+            guard let files = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for fname in files where fname.hasSuffix(".ips") || fname.hasSuffix(".crash") {
+                let full = (dir as NSString).appendingPathComponent(fname)
+                guard let attrs = try? fm.attributesOfItem(atPath: full),
+                      let mdate = attrs[.modificationDate] as? Date,
+                      mdate >= cutoff else { continue }
+                let procName = fname.components(separatedBy: "-").first ?? fname
+                crashTuples.append((mdate, [
+                    "fileName": fname,
+                    "process": procName,
+                    "modifiedAt": isoFmt.string(from: mdate),
+                    "path": full
+                ]))
+            }
+        }
+        crashTuples.sort { $0.0 > $1.0 }
+        let crashReports = Array(crashTuples.prefix(30)).map { $0.1 }
+
+        // 3. Xguard live & scheduled updater error/warning lines
+        var combinedXguard = self.logOutput
+        let schedPath = NSHomeDirectory() + "/" + self.scheduledLogRelPath
+        if let schedText = try? String(contentsOfFile: schedPath, encoding: .utf8) {
+            combinedXguard += "\n" + schedText
+        }
+        let keywords = ["error", "failed", "failure", "warn", "warning", "denied", "not permitted", "blocked", "timeout", "crash", "mismatch"]
+        var xguardErrors: [String] = []
+        var seen = Set<String>()
+        for rawLine in combinedXguard.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            let low = line.lowercased()
+            if keywords.contains(where: { low.contains($0) }) && !seen.contains(line) {
+                seen.insert(line)
+                xguardErrors.append(line)
+            }
+        }
+        if xguardErrors.count > 40 {
+            xguardErrors = Array(xguardErrors.suffix(40))
+        }
+
+        return (consoleErrors, crashReports, xguardErrors)
+    }
+
+    private func collectHardwareAndSoftwareSnapshot() -> (
+        modelTitle: String,
+        chipSummary: String,
+        isPortableMac: Bool,
+        hwRows: [MacSpecRow],
+        swRows: [MacSpecRow],
+        hardwareDict: [String: Any],
+        softwareBaseDict: [String: Any],
+        memSlot: MemorySlotSnapshot,
+        netInfo: (primaryIp: String, summary: String, interfaces: [[String: String]]),
+        gpuModels: [String],
+        displayRes: [String],
+        diskSummary: String,
+        uptimeStr: String,
+        uptimeSeconds: Int
+    ) {
+        let hwModel = self.runShell("sysctl -n hw.model 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cpuBrand = self.runShell("sysctl -n machdep.cpu.brand_string 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let totalCores = self.runShell("sysctl -n hw.ncpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pCores = self.runShell("sysctl -n hw.perflevel0.logicalcpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let eCores = self.runShell("sysctl -n hw.perflevel1.logicalcpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let spOut = self.runShell("/usr/sbin/system_profiler SPHardwareDataType SPDisplaysDataType 2>/dev/null || true").stdout
+        var modelName = ""
+        var chipName = ""
+        var serialNum = ""
+        var gpuModels: [String] = []
+        var gpuCores: [String] = []
+        var displayRes: [String] = []
+        var lastDisplayIdx: Int? = nil
+
+        for rawLine in spOut.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if modelName.isEmpty && line.hasPrefix("Model Name:") {
+                modelName = line.replacingOccurrences(of: "Model Name:", with: "").trimmingCharacters(in: .whitespaces)
+            } else if chipName.isEmpty && (line.hasPrefix("Chip:") || line.hasPrefix("Processor Name:")) {
+                chipName = line.replacingOccurrences(of: "Chip:", with: "")
+                    .replacingOccurrences(of: "Processor Name:", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+            } else if serialNum.isEmpty && line.hasPrefix("Serial Number") {
+                if let colon = line.firstIndex(of: ":") {
+                    serialNum = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                }
+            } else if line.hasPrefix("Chipset Model:") {
+                let g = line.replacingOccurrences(of: "Chipset Model:", with: "").trimmingCharacters(in: .whitespaces)
+                if !g.isEmpty && !gpuModels.contains(g) { gpuModels.append(g) }
+            } else if line.hasPrefix("Total Number of Cores:") {
+                let c = line.replacingOccurrences(of: "Total Number of Cores:", with: "").trimmingCharacters(in: .whitespaces)
+                if !c.isEmpty && !gpuModels.isEmpty { gpuCores.append("\(c) GPU cores") }
+            } else if line.hasPrefix("Resolution:") {
+                let r = line.replacingOccurrences(of: "Resolution:", with: "").trimmingCharacters(in: .whitespaces)
+                if !r.isEmpty {
+                    displayRes.append(r)
+                    lastDisplayIdx = displayRes.count - 1
+                }
+            } else if line.hasPrefix("UI Looks like:"), let idx = lastDisplayIdx {
+                let ui = line.replacingOccurrences(of: "UI Looks like:", with: "").trimmingCharacters(in: .whitespaces)
+                if !ui.isEmpty && !displayRes[idx].contains("UI:") {
+                    displayRes[idx] += " (UI: \(ui))"
+                }
+            }
+        }
+
+        let memSlot = self.collectMemorySlotSnapshot()
+        let netInfo = self.collectNetworkIpDetails()
+
+        var coreSummary = totalCores.isEmpty ? "\(ProcessInfo.processInfo.processorCount) cores" : "\(totalCores) cores"
+        if !pCores.isEmpty && !eCores.isEmpty {
+            coreSummary += " (\(pCores) Performance + \(eCores) Efficiency)"
+        }
+
+        let fmt = ByteCountFormatter()
+        fmt.allowedUnits = [.useGB, .useTB]
+        fmt.countStyle = .decimal
+        var diskSummary = "Unavailable"
+        var diskTotalStr = ""
+        var diskFreeStr = ""
+        var diskUsedStr = ""
+        let bootVolumeName = (try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeNameKey]).volumeName) ?? "Macintosh HD"
+        if let fs = try? FileManager.default.attributesOfFileSystem(forPath: "/"),
+           let total = fs[.systemSize] as? NSNumber,
+           let free = fs[.systemFreeSize] as? NSNumber {
+            let totalBytes = total.int64Value
+            let freeBytes = free.int64Value
+            let usedBytes = max(0, totalBytes - freeBytes)
+            diskTotalStr = fmt.string(fromByteCount: totalBytes)
+            diskFreeStr = fmt.string(fromByteCount: freeBytes)
+            diskUsedStr = fmt.string(fromByteCount: usedBytes)
+            diskSummary = "\(diskFreeStr) available of \(diskTotalStr) (\(diskUsedStr) used · \(bootVolumeName))"
+        }
+
+        let battOut = self.runShell("/usr/bin/pmset -g batt 2>/dev/null || true").stdout
+        let hasBattery = battOut.contains("InternalBattery")
+        var powerSummary = "Desktop AC Power (No Internal Battery)"
+        if hasBattery {
+            let lines = battOut.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+            if let bLine = lines.first(where: { $0.contains("InternalBattery") }) {
+                powerSummary = bLine.replacingOccurrences(of: "\t", with: " ")
+            } else {
+                powerSummary = self.isOnBatteryPower ? "On Battery Power" : "AC Power Connected"
+            }
+        }
+
+        #if arch(arm64)
+        let archLabel = "Apple Silicon (arm64)"
+        #else
+        let archLabel = "Intel (x86_64)"
+        #endif
+
+        let osName = self.runShell("sw_vers -productName 2>/dev/null || echo macOS").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let osVer = self.runShell("sw_vers -productVersion 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let osBuild = self.runShell("sw_vers -buildVersion 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kernel = self.runShell("uname -sr 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let upSec = Int(ProcessInfo.processInfo.systemUptime)
+        let days = upSec / 86400
+        let hrs = (upSec % 86400) / 3600
+        let mins = (upSec % 3600) / 60
+        let uptimeStr = days > 0 ? "\(days)d \(hrs)h \(mins)m" : "\(hrs)h \(mins)m"
+
+        let brewVer = self.runShell("brew --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let swiftVer = self.runShell("swift --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let gitVer = self.runShell("git --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let resolvedModel = modelName.isEmpty ? (hwModel.isEmpty ? "Mac" : hwModel) : (hwModel.isEmpty ? modelName : "\(modelName) (\(hwModel))")
+        let resolvedChip = !chipName.isEmpty ? chipName : (!cpuBrand.isEmpty ? cpuBrand : archLabel)
+        let gpuLabel: String = {
+            if gpuModels.isEmpty { return resolvedChip }
+            let base = gpuModels.joined(separator: " · ")
+            return gpuCores.isEmpty ? base : "\(base) (\(gpuCores.joined(separator: ", ")))"
+        }()
+        let displayLabel = displayRes.isEmpty ? "Built-in / External Display" : displayRes.joined(separator: " | ")
+
+        var hwRows: [MacSpecRow] = [
+            MacSpecRow(label: "Model", value: resolvedModel),
+            MacSpecRow(label: "Chip / Processor", value: resolvedChip),
+            MacSpecRow(label: "CPU Cores", value: coreSummary),
+            MacSpecRow(label: "Architecture", value: archLabel),
+            MacSpecRow(label: "Memory (RAM)", value: memSlot.summary),
+            MacSpecRow(label: "Graphics (GPU)", value: gpuLabel),
+            MacSpecRow(label: "Display(s)", value: displayLabel),
+            MacSpecRow(label: "Boot Disk (/)", value: diskSummary),
+            MacSpecRow(label: "Local IP Address", value: netInfo.summary),
+            MacSpecRow(label: "Power / Battery", value: powerSummary)
+        ]
+        if !serialNum.isEmpty {
+            hwRows.append(MacSpecRow(label: "Serial Number", value: serialNum))
+        }
+
+        let postureSummary = [
+            "Firewall: \(self.firewallEnabled == true ? "ON" : "OFF")",
+            "Stealth: \(self.stealthEnabled == true ? "ON" : "OFF")",
+            "FileVault: \(self.fileVaultEnabled == true ? "ON" : "OFF")",
+            "SIP: \(self.sipEnabled == true ? "ON" : "OFF")"
+        ].joined(separator: " · ")
+
+        let osFull = "\(osName) \(osVer.isEmpty ? self.currentOSVersion : osVer)\(osBuild.isEmpty ? "" : " (\(osBuild))")"
+        let hostLocalized = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+
+        let swRows: [MacSpecRow] = [
+            MacSpecRow(label: "Operating System", value: osFull),
+            MacSpecRow(label: "Kernel", value: kernel.isEmpty ? "Darwin" : kernel),
+            MacSpecRow(label: "Computer Name", value: hostLocalized),
+            MacSpecRow(label: "Current User", value: NSUserName()),
+            MacSpecRow(label: "System Uptime", value: uptimeStr),
+            MacSpecRow(label: "Security Posture", value: postureSummary),
+            MacSpecRow(label: "Managed Apps", value: "\(self.items.count) tracked · \(self.loadPinnedTeamIds().count) Team ID(s) pinned"),
+            MacSpecRow(label: "Homebrew", value: brewVer.isEmpty ? "Not installed" : brewVer),
+            MacSpecRow(label: "Swift Toolchain", value: swiftVer.isEmpty ? "Not installed" : swiftVer),
+            MacSpecRow(label: "Git", value: gitVer.isEmpty ? "Not installed" : gitVer)
+        ]
+
+        let memoryDict: [String: Any] = [
+            "totalGB": memSlot.totalGB,
+            "summary": memSlot.summary,
+            "slotsTotal": memSlot.totalSlots,
+            "slotsUsed": memSlot.usedSlots,
+            "slots": memSlot.slots
+        ]
+        let storageDict: [String: Any] = [
+            "volumeName": bootVolumeName,
+            "total": diskTotalStr,
+            "used": diskUsedStr,
+            "available": diskFreeStr,
+            "summary": diskSummary
+        ]
+        let graphicsDict: [String: Any] = [
+            "summary": gpuLabel,
+            "models": gpuModels.isEmpty ? [resolvedChip] : gpuModels
+        ]
+        let networkDict: [String: Any] = [
+            "primaryIp": netInfo.primaryIp,
+            "summary": netInfo.summary,
+            "interfaces": netInfo.interfaces
+        ]
+
+        let hardwareDict: [String: Any] = [
+            "model": resolvedModel,
+            "processor": resolvedChip,
+            "cpuCores": coreSummary,
+            "architecture": archLabel,
+            "memory": memoryDict,
+            "storage": storageDict,
+            "graphics": graphicsDict,
+            "displays": displayRes.isEmpty ? [displayLabel] : displayRes,
+            "network": networkDict,
+            "power": powerSummary,
+            "serialNumber": serialNum
+        ]
+
+        let softwareBaseDict: [String: Any] = [
+            "operatingSystem": osFull,
+            "osVersion": osVer.isEmpty ? self.currentOSVersion : osVer,
+            "osBuild": osBuild,
+            "kernel": kernel.isEmpty ? "Darwin" : kernel,
+            "computerName": hostLocalized,
+            "currentUser": NSUserName(),
+            "uptime": uptimeStr,
+            "uptimeSeconds": upSec,
+            "toolchains": [
+                "homebrew": brewVer.isEmpty ? "Not installed" : brewVer,
+                "swift": swiftVer.isEmpty ? "Not installed" : swiftVer,
+                "git": gitVer.isEmpty ? "Not installed" : gitVer
+            ]
+        ]
+
+        return (
+            modelTitle: resolvedModel,
+            chipSummary: "\(resolvedChip) · \(memSlot.totalGB) GB RAM",
+            isPortableMac: hasBattery,
+            hwRows: hwRows,
+            swRows: swRows,
+            hardwareDict: hardwareDict,
+            softwareBaseDict: softwareBaseDict,
+            memSlot: memSlot,
+            netInfo: netInfo,
+            gpuModels: gpuModels.isEmpty ? [resolvedChip] : gpuModels,
+            displayRes: displayRes.isEmpty ? [displayLabel] : displayRes,
+            diskSummary: diskSummary,
+            uptimeStr: uptimeStr,
+            uptimeSeconds: upSec
+        )
+    }
+
+    private func buildAuditSnapshotData(
+        includeErrorLogs: Bool,
+        agentsSnapshot: [LaunchAgentEntry],
+        startupSnapshot: [StartupAppItem],
+        itemsSnapshot: [DepItem],
+        selfUpdateSnapshot: [SelfUpdateAuditRow],
+        pinnedTeamsSnapshot: [String]
+    ) -> (jsonPayload: [String: Any], csvText: String) {
+        let isoNow = ISO8601DateFormatter().string(from: Date())
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let sys = self.collectHardwareAndSoftwareSnapshot()
+        let activeAgents = agentsSnapshot.filter { $0.isEnabled }
+        let disabledAgents = agentsSnapshot.filter { !$0.isEnabled }
+        let suspectAgents = agentsSnapshot.filter { $0.riskLevel == .suspicious }
+        let reviewAgents = agentsSnapshot.filter { $0.riskLevel == .review }
+        let orphanedAgents = agentsSnapshot.filter { $0.isOrphaned }
+
+        let errLogs: (consoleErrors: [String], crashReports: [[String: String]], xguardErrors: [String]) = includeErrorLogs
+            ? self.collectRecentErrorLogs()
+            : ([], [], [])
+
+        // ---- CSV (cleanly grouped: Hardware, Software, ErrorLogs) ----
+        var rows: [String] = ["Group,Section,Name,Status,ValueOrDetail,Metadata"]
+
+        // Group 1: Hardware
+        for r in sys.hwRows {
+            rows.append(["Hardware", "System", r.label, "INFO", r.value, ""].map(csvEscape).joined(separator: ","))
+        }
+        for slot in sys.memSlot.slots {
+            let slotName = slot["slot"] ?? "RAM Slot"
+            let sz = slot["size"] ?? "Empty"
+            let st = sz.lowercased() == "empty" ? "EMPTY" : "USED"
+            let detail = [sz, slot["type"] ?? "", slot["speed"] ?? ""].filter { !$0.isEmpty && $0.lowercased() != "empty" }.joined(separator: " ")
+            rows.append(["Hardware", "RAM Slot", slotName, st, detail.isEmpty ? sz : detail, slot["manufacturer"] ?? ""].map(csvEscape).joined(separator: ","))
+        }
+        for iface in sys.netInfo.interfaces {
+            rows.append(["Hardware", "Network", iface["interface"] ?? "en0", "UP", iface["ipv4"] ?? "", iface["port"] ?? ""].map(csvEscape).joined(separator: ","))
+        }
+
+        // Group 2: Software (OS & Uptime, Security Posture, Startup Apps, All Agents, Audit Checks, Applications)
+        for r in sys.swRows {
+            rows.append(["Software", "System", r.label, "INFO", r.value, ""].map(csvEscape).joined(separator: ","))
+        }
+        rows.append(["Software", "SecurityPosture", "macOS Firewall", firewallEnabled == true ? "ON" : "OFF", firewallDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Software", "SecurityPosture", "Stealth Mode", stealthEnabled == true ? "ON" : "OFF", stealthDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Software", "SecurityPosture", "FileVault", fileVaultEnabled == true ? "ON" : "OFF", fileVaultDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Software", "SecurityPosture", "Gatekeeper", gatekeeperEnabled == true ? "ON" : "OFF", gatekeeperDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Software", "SecurityPosture", "XProtect", xprotectEnabled == true ? "ON" : "OFF", xprotectDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Software", "SecurityPosture", "SIP", sipEnabled == true ? "ON" : "OFF", sipDetail, ""].map(csvEscape).joined(separator: ","))
+        rows.append(["Software", "SecurityPosture", "Time Machine", timeMachineEnabled == true ? "ON" : "OFF", timeMachineDetail, ""].map(csvEscape).joined(separator: ","))
+
+        for st in startupSnapshot {
+            let meta = [st.kindLabel, st.loginAppPath ?? st.plistPath ?? ""].filter { !$0.isEmpty }.joined(separator: " | ")
+            rows.append(["Software", "StartupApp", st.name, st.isEnabled ? "ENABLED" : "DISABLED", st.subtitle, meta].map(csvEscape).joined(separator: ","))
+        }
+        for ag in agentsSnapshot {
+            let statusStr = "\(ag.isEnabled ? "ACTIVE" : "DISABLED") · \(ag.riskLevel.rawValue)"
+            let detail = "\(ag.scope) — \(ag.riskReason)"
+            let meta = [ag.teamIdentifier ?? "", ag.programPath ?? ag.plistPath].filter { !$0.isEmpty }.joined(separator: " | ")
+            rows.append(["Software", "Agent", ag.label, statusStr, detail, meta].map(csvEscape).joined(separator: ","))
+        }
+        for row in selfUpdateSnapshot {
+            rows.append(["Software", "AuditCheck", row.label, row.isWarning ? "WARNING" : "OK", row.detail, isoNow].map(csvEscape).joined(separator: ","))
+        }
+        for item in itemsSnapshot {
+            let st = item.brokenReason != nil ? "GHOST" : (item.isPinned ? "PINNED" : (item.isOutdated ? "OUTDATED" : "CURRENT"))
+            let ver = "\(item.installedVersion) -> \(item.latestVersion)"
+            let meta = [item.manager, item.archLabel ?? "", item.appPath ?? ""].filter { !$0.isEmpty }.joined(separator: " | ")
+            rows.append(["Software", "Application", item.name, st, ver, meta].map(csvEscape).joined(separator: ","))
+        }
+
+        // Group 3: Console, Crash & Xguard Error Logs (when enabled)
+        if includeErrorLogs {
+            for cr in errLogs.crashReports {
+                rows.append(["ErrorLogs", "CrashReport", cr["process"] ?? "Process", "CRASH", cr["fileName"] ?? "", "\(cr["modifiedAt"] ?? "") | \(cr["path"] ?? "")"].map(csvEscape).joined(separator: ","))
+            }
+            for (idx, line) in errLogs.consoleErrors.enumerated() {
+                rows.append(["ErrorLogs", "ConsoleError", "Log #\(idx + 1)", "ERROR/FAULT", line, "macOS Unified Log (last 30m)"].map(csvEscape).joined(separator: ","))
+            }
+            for (idx, line) in errLogs.xguardErrors.enumerated() {
+                rows.append(["ErrorLogs", "XguardError", "Entry #\(idx + 1)", "WARN/ERROR", line, "Xguard Updater Log"].map(csvEscape).joined(separator: ","))
+            }
+        }
+
+        // ---- JSON (cleanly grouped: metadata, hardware, software, errorLogs) ----
+        var softwareDict = sys.softwareBaseDict
+        softwareDict["xguardVersion"] = appVer
+        let postureDict: [String: Any] = [
+            "firewallEnabled": firewallEnabled as Any,
+            "firewallDetail": firewallDetail,
+            "stealthEnabled": stealthEnabled as Any,
+            "stealthDetail": stealthDetail,
+            "fileVaultEnabled": fileVaultEnabled as Any,
+            "fileVaultDetail": fileVaultDetail,
+            "gatekeeperEnabled": gatekeeperEnabled as Any,
+            "gatekeeperDetail": gatekeeperDetail,
+            "xprotectEnabled": xprotectEnabled as Any,
+            "xprotectDetail": xprotectDetail,
+            "sipEnabled": sipEnabled as Any,
+            "sipDetail": sipDetail,
+            "timeMachineEnabled": timeMachineEnabled as Any,
+            "timeMachineDetail": timeMachineDetail,
+            "travelModePauseBatteryHotspot": pauseOnBatteryOrHotspot,
+            "quietHoursEnabled": quietHoursEnabled
+        ]
+        softwareDict["securityPosture"] = postureDict
+        softwareDict["pinnedTeamIds"] = pinnedTeamsSnapshot
+        softwareDict["startupApps"] = startupSnapshot.map { (st: StartupAppItem) -> [String: Any] in
+            [
+                "name": st.name,
+                "kind": st.kindLabel,
+                "isEnabled": st.isEnabled,
+                "subtitle": st.subtitle,
+                "path": st.loginAppPath ?? st.plistPath ?? ""
+            ]
+        }
+        softwareDict["agentsSummary"] = [
+            "total": agentsSnapshot.count,
+            "active": activeAgents.count,
+            "disabled": disabledAgents.count,
+            "suspect": suspectAgents.count,
+            "review": reviewAgents.count,
+            "orphaned": orphanedAgents.count
+        ]
+        softwareDict["agents"] = agentsSnapshot.map { (ag: LaunchAgentEntry) -> [String: Any] in
+            [
+                "label": ag.label,
+                "isEnabled": ag.isEnabled,
+                "scope": ag.scope,
+                "runAtLoad": ag.runAtLoad,
+                "riskLevel": ag.riskLevel.rawValue,
+                "riskReason": ag.riskReason,
+                "isUserTrusted": ag.isUserTrusted,
+                "teamIdentifier": ag.teamIdentifier ?? "",
+                "isOrphaned": ag.isOrphaned,
+                "programPath": ag.programPath ?? "",
+                "plistPath": ag.plistPath
+            ]
+        }
+        softwareDict["auditChecks"] = selfUpdateSnapshot.map { (row: SelfUpdateAuditRow) -> [String: Any] in
+            [
+                "label": row.label,
+                "detail": row.detail,
+                "isWarning": row.isWarning
+            ]
+        }
+        softwareDict["applications"] = itemsSnapshot.map { (item: DepItem) -> [String: Any] in
+            [
+                "name": item.name,
+                "manager": item.manager,
+                "installedVersion": item.installedVersion,
+                "latestVersion": item.latestVersion,
+                "isOutdated": item.isOutdated,
+                "isPinned": item.isPinned,
+                "arch": item.archLabel ?? "",
+                "path": item.appPath ?? ""
+            ]
+        }
+
+        let metadataDict: [String: Any] = [
+            "generatedAt": isoNow,
+            "xguardVersion": appVer,
+            "hostName": Host.current().localizedName ?? "Mac",
+            "includeErrorLogs": includeErrorLogs
+        ]
+        let errorLogsDict: [String: Any] = [
+            "collected": includeErrorLogs,
+            "consoleErrorsLast30mCount": errLogs.consoleErrors.count,
+            "consoleErrorsLast30m": errLogs.consoleErrors,
+            "crashReportsLast7dCount": errLogs.crashReports.count,
+            "crashReportsLast7d": errLogs.crashReports,
+            "xguardLogErrorsCount": errLogs.xguardErrors.count,
+            "xguardLogErrors": errLogs.xguardErrors
+        ]
+        let payload: [String: Any] = [
+            "metadata": metadataDict,
+            "hardware": sys.hardwareDict,
+            "software": softwareDict,
+            "errorLogs": errorLogsDict
+        ]
+
+        return (payload, rows.joined(separator: "\n"))
+    }
+
+    func exportSecurityAudit(asCSV: Bool, includeErrorLogs: Bool = true) {
+        guard !isExportingAudit else { return }
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         let dateTag = df.string(from: Date())
-        let isoNow = ISO8601DateFormatter().string(from: Date())
-        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
 
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = "Xguard-Security-Audit-\(dateTag).\(asCSV ? "csv" : "json")"
-        panel.title = "Export Xguard Security & Patch Audit"
+        panel.nameFieldStringValue = "Xguard-Audit-Snapshot-\(dateTag).\(asCSV ? "csv" : "json")"
+        panel.title = "Export Audit Snapshot"
         guard panel.runModal() == .OK, let destUrl = panel.url else { return }
 
-        if asCSV {
-            var rows: [String] = ["Section,Name,Status,VersionOrDetail,TargetOrMetadata"]
-            rows.append(["Posture", "macOS Firewall", firewallEnabled == true ? "ON" : "OFF", firewallDetail, ""].map(csvEscape).joined(separator: ","))
-            rows.append(["Posture", "Stealth Mode", stealthEnabled == true ? "ON" : "OFF", stealthDetail, ""].map(csvEscape).joined(separator: ","))
-            rows.append(["Posture", "FileVault", fileVaultEnabled == true ? "ON" : "OFF", fileVaultDetail, ""].map(csvEscape).joined(separator: ","))
-            rows.append(["Posture", "Gatekeeper", gatekeeperEnabled == true ? "ON" : "OFF", gatekeeperDetail, ""].map(csvEscape).joined(separator: ","))
-            rows.append(["Posture", "XProtect", xprotectEnabled == true ? "ON" : "OFF", xprotectDetail, ""].map(csvEscape).joined(separator: ","))
-            rows.append(["Posture", "SIP", sipEnabled == true ? "ON" : "OFF", sipDetail, ""].map(csvEscape).joined(separator: ","))
-            rows.append(["Posture", "Time Machine", timeMachineEnabled == true ? "ON" : "OFF", timeMachineDetail, ""].map(csvEscape).joined(separator: ","))
-            let activeAgents = launchAgents.filter { $0.isEnabled }
-            for ag in activeAgents {
-                let statusStr = "\(ag.riskLevel.rawValue): \(ag.riskReason)"
-                rows.append(["Agent", ag.label, statusStr, ag.scope, ag.programPath ?? ag.plistPath].map(csvEscape).joined(separator: ","))
-            }
-            for row in selfUpdateRows {
-                rows.append(["Audit", row.label, row.isWarning ? "WARNING" : "OK", row.detail, isoNow].map(csvEscape).joined(separator: ","))
-            }
-            for item in items {
-                let st = item.brokenReason != nil ? "GHOST" : (item.isPinned ? "PINNED" : (item.isOutdated ? "OUTDATED" : "CURRENT"))
-                let ver = "\(item.installedVersion) -> \(item.latestVersion)"
-                let meta = [item.manager, item.archLabel ?? "", item.appPath ?? ""].filter { !$0.isEmpty }.joined(separator: " | ")
-                rows.append(["Application", item.name, st, ver, meta].map(csvEscape).joined(separator: ","))
-            }
-            let csvText = rows.joined(separator: "\n")
+        let agentsSnap = self.launchAgents
+        let startupSnap = self.startupApps
+        let itemsSnap = self.items
+        let auditSnap = self.selfUpdateRows
+        let pinnedSnap = self.loadPinnedTeamIds()
+
+        isExportingAudit = true
+        auditStatusNote = includeErrorLogs
+            ? "Collecting Mac hardware, software, agents & Console error logs..."
+            : "Collecting Mac hardware, software, agents & startup items..."
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let result = self.buildAuditSnapshotData(
+                includeErrorLogs: includeErrorLogs,
+                agentsSnapshot: agentsSnap,
+                startupSnapshot: startupSnap,
+                itemsSnapshot: itemsSnap,
+                selfUpdateSnapshot: auditSnap,
+                pinnedTeamsSnapshot: pinnedSnap
+            )
+            var errMsg: String? = nil
             do {
-                try csvText.write(to: destUrl, atomically: true, encoding: .utf8)
-                statusMessage = "Exported CSV audit to \(destUrl.lastPathComponent)."
-                auditStatusNote = "Saved CSV audit to \(destUrl.lastPathComponent)."
-            } catch {
-                statusMessage = "CSV export failed: \(error.localizedDescription)"
-                auditStatusNote = "CSV export failed: \(error.localizedDescription)"
-            }
-        } else {
-            let activeAgents = launchAgents.filter { $0.isEnabled }
-            let payload: [String: Any] = [
-                "generatedAt": isoNow,
-                "xguardVersion": appVer,
-                "osVersion": currentOSVersion,
-                "hostName": Host.current().localizedName ?? "Mac",
-                "systemPosture": [
-                    "firewallEnabled": firewallEnabled as Any,
-                    "stealthEnabled": stealthEnabled as Any,
-                    "fileVaultEnabled": fileVaultEnabled as Any,
-                    "gatekeeperEnabled": gatekeeperEnabled as Any,
-                    "xprotectEnabled": xprotectEnabled as Any,
-                    "sipEnabled": sipEnabled as Any,
-                    "timeMachineEnabled": timeMachineEnabled as Any,
-                    "timeMachineDetail": timeMachineDetail,
-                    "travelModePauseBatteryHotspot": pauseOnBatteryOrHotspot,
-                    "quietHoursEnabled": quietHoursEnabled
-                ],
-                "activeAgents": activeAgents.map { [
-                    "label": $0.label,
-                    "scope": $0.scope,
-                    "riskLevel": $0.riskLevel.rawValue,
-                    "riskReason": $0.riskReason,
-                    "teamIdentifier": $0.teamIdentifier ?? "",
-                    "isOrphaned": $0.isOrphaned,
-                    "programPath": $0.programPath ?? ""
-                ] },
-                "pinnedTeamIds": loadPinnedTeamIds(),
-                "auditChecks": selfUpdateRows.map { [
-                    "label": $0.label,
-                    "detail": $0.detail,
-                    "isWarning": $0.isWarning
-                ] },
-                "applications": items.map { [
-                    "name": $0.name,
-                    "manager": $0.manager,
-                    "installedVersion": $0.installedVersion,
-                    "latestVersion": $0.latestVersion,
-                    "isOutdated": $0.isOutdated,
-                    "isPinned": $0.isPinned,
-                    "arch": $0.archLabel ?? "",
-                    "path": $0.appPath ?? ""
-                ] }
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
-                do {
+                if asCSV {
+                    try result.csvText.write(to: destUrl, atomically: true, encoding: .utf8)
+                } else {
+                    let data = try JSONSerialization.data(withJSONObject: result.jsonPayload, options: [.prettyPrinted, .sortedKeys])
                     try data.write(to: destUrl)
-                    statusMessage = "Exported JSON audit to \(destUrl.lastPathComponent)."
-                    auditStatusNote = "Saved JSON audit to \(destUrl.lastPathComponent)."
-                } catch {
-                    statusMessage = "JSON export failed: \(error.localizedDescription)"
-                    auditStatusNote = "JSON export failed: \(error.localizedDescription)"
+                }
+            } catch {
+                errMsg = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                self.isExportingAudit = false
+                if let e = errMsg {
+                    self.statusMessage = "\(asCSV ? "CSV" : "JSON") export failed: \(e)"
+                    self.auditStatusNote = "\(asCSV ? "CSV" : "JSON") export failed: \(e)"
+                } else {
+                    self.statusMessage = "Exported \(asCSV ? "CSV" : "JSON") audit snapshot to \(destUrl.lastPathComponent)."
+                    self.auditStatusNote = "Saved \(asCSV ? "CSV" : "JSON") audit snapshot to \(destUrl.lastPathComponent)."
                 }
             }
         }
     }
 
-    func exportSecurityAuditFormats(includeJSON: Bool, includeCSV: Bool) {
-        guard includeJSON || includeCSV else { return }
+    func exportSecurityAuditFormats(includeJSON: Bool, includeCSV: Bool, includeErrorLogs: Bool = true) {
+        guard includeJSON || includeCSV, !isExportingAudit else { return }
         if includeJSON && !includeCSV {
-            exportSecurityAudit(asCSV: false)
+            exportSecurityAudit(asCSV: false, includeErrorLogs: includeErrorLogs)
             return
         }
         if includeCSV && !includeJSON {
-            exportSecurityAudit(asCSV: true)
+            exportSecurityAudit(asCSV: true, includeErrorLogs: includeErrorLogs)
             return
         }
 
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         let dateTag = df.string(from: Date())
-        let isoNow = ISO8601DateFormatter().string(from: Date())
-        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
 
         let panel = NSOpenPanel()
-        panel.title = "Choose Folder to Export JSON + CSV Audit Reports"
+        panel.title = "Choose Folder to Export JSON + CSV Audit Snapshots"
         panel.prompt = "Export Both"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let dirUrl = panel.url else { return }
 
-        let jsonUrl = dirUrl.appendingPathComponent("Xguard-Security-Audit-\(dateTag).json")
-        let csvUrl = dirUrl.appendingPathComponent("Xguard-Security-Audit-\(dateTag).csv")
+        let jsonUrl = dirUrl.appendingPathComponent("Xguard-Audit-Snapshot-\(dateTag).json")
+        let csvUrl = dirUrl.appendingPathComponent("Xguard-Audit-Snapshot-\(dateTag).csv")
 
-        var rows: [String] = ["Section,Name,Status,VersionOrDetail,TargetOrMetadata"]
-        rows.append(["Posture", "macOS Firewall", firewallEnabled == true ? "ON" : "OFF", firewallDetail, ""].map(csvEscape).joined(separator: ","))
-        rows.append(["Posture", "Stealth Mode", stealthEnabled == true ? "ON" : "OFF", stealthDetail, ""].map(csvEscape).joined(separator: ","))
-        rows.append(["Posture", "FileVault", fileVaultEnabled == true ? "ON" : "OFF", fileVaultDetail, ""].map(csvEscape).joined(separator: ","))
-        rows.append(["Posture", "Gatekeeper", gatekeeperEnabled == true ? "ON" : "OFF", gatekeeperDetail, ""].map(csvEscape).joined(separator: ","))
-        rows.append(["Posture", "XProtect", xprotectEnabled == true ? "ON" : "OFF", xprotectDetail, ""].map(csvEscape).joined(separator: ","))
-        rows.append(["Posture", "SIP", sipEnabled == true ? "ON" : "OFF", sipDetail, ""].map(csvEscape).joined(separator: ","))
-        rows.append(["Posture", "Time Machine", timeMachineEnabled == true ? "ON" : "OFF", timeMachineDetail, ""].map(csvEscape).joined(separator: ","))
-        let activeAgents = launchAgents.filter { $0.isEnabled }
-        for ag in activeAgents {
-            let statusStr = "\(ag.riskLevel.rawValue): \(ag.riskReason)"
-            rows.append(["Agent", ag.label, statusStr, ag.scope, ag.programPath ?? ag.plistPath].map(csvEscape).joined(separator: ","))
-        }
-        for row in selfUpdateRows {
-            rows.append(["Audit", row.label, row.isWarning ? "WARNING" : "OK", row.detail, isoNow].map(csvEscape).joined(separator: ","))
-        }
-        for item in items {
-            let st = item.brokenReason != nil ? "GHOST" : (item.isPinned ? "PINNED" : (item.isOutdated ? "OUTDATED" : "CURRENT"))
-            let ver = "\(item.installedVersion) -> \(item.latestVersion)"
-            let meta = [item.manager, item.archLabel ?? "", item.appPath ?? ""].filter { !$0.isEmpty }.joined(separator: " | ")
-            rows.append(["Application", item.name, st, ver, meta].map(csvEscape).joined(separator: ","))
-        }
+        let agentsSnap = self.launchAgents
+        let startupSnap = self.startupApps
+        let itemsSnap = self.items
+        let auditSnap = self.selfUpdateRows
+        let pinnedSnap = self.loadPinnedTeamIds()
 
-        let payload: [String: Any] = [
-            "generatedAt": isoNow,
-            "xguardVersion": appVer,
-            "osVersion": currentOSVersion,
-            "hostName": Host.current().localizedName ?? "Mac",
-            "systemPosture": [
-                "firewallEnabled": firewallEnabled as Any,
-                "stealthEnabled": stealthEnabled as Any,
-                "fileVaultEnabled": fileVaultEnabled as Any,
-                "gatekeeperEnabled": gatekeeperEnabled as Any,
-                "xprotectEnabled": xprotectEnabled as Any,
-                "sipEnabled": sipEnabled as Any,
-                "timeMachineEnabled": timeMachineEnabled as Any,
-                "timeMachineDetail": timeMachineDetail,
-                "travelModePauseBatteryHotspot": pauseOnBatteryOrHotspot,
-                "quietHoursEnabled": quietHoursEnabled
-            ],
-            "activeAgents": activeAgents.map { [
-                "label": $0.label,
-                "scope": $0.scope,
-                "riskLevel": $0.riskLevel.rawValue,
-                "riskReason": $0.riskReason,
-                "teamIdentifier": $0.teamIdentifier ?? "",
-                "isOrphaned": $0.isOrphaned,
-                "programPath": $0.programPath ?? ""
-            ] },
-            "pinnedTeamIds": loadPinnedTeamIds(),
-            "auditChecks": selfUpdateRows.map { [
-                "label": $0.label,
-                "detail": $0.detail,
-                "isWarning": $0.isWarning
-            ] },
-            "applications": items.map { [
-                "name": $0.name,
-                "manager": $0.manager,
-                "installedVersion": $0.installedVersion,
-                "latestVersion": $0.latestVersion,
-                "isOutdated": $0.isOutdated,
-                "isPinned": $0.isPinned,
-                "arch": $0.archLabel ?? "",
-                "path": $0.appPath ?? ""
-            ] }
-        ]
+        isExportingAudit = true
+        auditStatusNote = includeErrorLogs
+            ? "Collecting Mac hardware, software, agents & Console error logs..."
+            : "Collecting Mac hardware, software, agents & startup items..."
 
-        do {
-            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let result = self.buildAuditSnapshotData(
+                includeErrorLogs: includeErrorLogs,
+                agentsSnapshot: agentsSnap,
+                startupSnapshot: startupSnap,
+                itemsSnapshot: itemsSnap,
+                selfUpdateSnapshot: auditSnap,
+                pinnedTeamsSnapshot: pinnedSnap
+            )
+            var errMsg: String? = nil
+            do {
+                let data = try JSONSerialization.data(withJSONObject: result.jsonPayload, options: [.prettyPrinted, .sortedKeys])
                 try data.write(to: jsonUrl)
+                try result.csvText.write(to: csvUrl, atomically: true, encoding: .utf8)
+            } catch {
+                errMsg = error.localizedDescription
             }
-            try rows.joined(separator: "\n").write(to: csvUrl, atomically: true, encoding: .utf8)
-            auditStatusNote = "Exported both JSON & CSV reports into \(dirUrl.lastPathComponent)/."
-            statusMessage = "Exported JSON + CSV security audits."
-        } catch {
-            auditStatusNote = "Dual export failed: \(error.localizedDescription)"
-            statusMessage = "Audit export failed."
+            DispatchQueue.main.async {
+                self.isExportingAudit = false
+                if let e = errMsg {
+                    self.auditStatusNote = "Dual export failed: \(e)"
+                    self.statusMessage = "Audit snapshot export failed."
+                } else {
+                    self.auditStatusNote = "Exported both JSON & CSV audit snapshots into \(dirUrl.lastPathComponent)/."
+                    self.statusMessage = "Exported JSON + CSV audit snapshots."
+                }
+            }
         }
     }
 
@@ -5118,142 +5798,15 @@ final class UpdaterViewModel: ObservableObject {
         isLoadingMacSpecs = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let hwModel = self.runShell("sysctl -n hw.model 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cpuBrand = self.runShell("sysctl -n machdep.cpu.brand_string 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let totalCores = self.runShell("sysctl -n hw.ncpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pCores = self.runShell("sysctl -n hw.perflevel0.logicalcpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let eCores = self.runShell("sysctl -n hw.perflevel1.logicalcpu 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            let spOut = self.runShell("/usr/sbin/system_profiler SPHardwareDataType SPDisplaysDataType 2>/dev/null || true").stdout
-            var modelName = ""
-            var chipName = ""
-            var serialNum = ""
-            var gpuModels: [String] = []
-            var displayRes: [String] = []
-            for rawLine in spOut.components(separatedBy: .newlines) {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                if modelName.isEmpty && line.hasPrefix("Model Name:") {
-                    modelName = line.replacingOccurrences(of: "Model Name:", with: "").trimmingCharacters(in: .whitespaces)
-                } else if chipName.isEmpty && (line.hasPrefix("Chip:") || line.hasPrefix("Processor Name:")) {
-                    chipName = line.replacingOccurrences(of: "Chip:", with: "")
-                        .replacingOccurrences(of: "Processor Name:", with: "")
-                        .trimmingCharacters(in: .whitespaces)
-                } else if serialNum.isEmpty && line.hasPrefix("Serial Number") {
-                    if let colon = line.firstIndex(of: ":") {
-                        serialNum = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                    }
-                } else if line.hasPrefix("Chipset Model:") {
-                    let g = line.replacingOccurrences(of: "Chipset Model:", with: "").trimmingCharacters(in: .whitespaces)
-                    if !g.isEmpty && !gpuModels.contains(g) { gpuModels.append(g) }
-                } else if line.hasPrefix("Resolution:") {
-                    let r = line.replacingOccurrences(of: "Resolution:", with: "").trimmingCharacters(in: .whitespaces)
-                    if !r.isEmpty { displayRes.append(r) }
-                }
-            }
-
-            let memBytes = ProcessInfo.processInfo.physicalMemory
-            let memGb = Int(round(Double(memBytes) / 1_073_741_824.0))
-            let ramLabel = "\(memGb) GB Unified / Physical RAM"
-
-            var coreSummary = totalCores.isEmpty ? "\(ProcessInfo.processInfo.processorCount) cores" : "\(totalCores) cores"
-            if !pCores.isEmpty && !eCores.isEmpty {
-                coreSummary += " (\(pCores) Performance + \(eCores) Efficiency)"
-            }
-
-            let fmt = ByteCountFormatter()
-            fmt.allowedUnits = [.useGB, .useTB]
-            fmt.countStyle = .decimal
-            var diskSummary = "Unavailable"
-            if let fs = try? FileManager.default.attributesOfFileSystem(forPath: "/"),
-               let total = fs[.systemSize] as? NSNumber,
-               let free = fs[.systemFreeSize] as? NSNumber {
-                let totalStr = fmt.string(fromByteCount: total.int64Value)
-                let freeStr = fmt.string(fromByteCount: free.int64Value)
-                diskSummary = "\(freeStr) available of \(totalStr)"
-            }
-
-            let battOut = self.runShell("/usr/bin/pmset -g batt 2>/dev/null || true").stdout
-            let hasBattery = battOut.contains("InternalBattery")
-            var powerSummary = "Desktop AC Power (No Internal Battery)"
-            if hasBattery {
-                let lines = battOut.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
-                if let bLine = lines.first(where: { $0.contains("InternalBattery") }) {
-                    let cleaned = bLine.replacingOccurrences(of: "\t", with: " ")
-                    powerSummary = cleaned
-                } else {
-                    powerSummary = self.isOnBatteryPower ? "On Battery Power" : "AC Power Connected"
-                }
-            }
-
-            #if arch(arm64)
-            let archLabel = "Apple Silicon (arm64)"
-            #else
-            let archLabel = "Intel (x86_64)"
-            #endif
-
-            let osName = self.runShell("sw_vers -productName 2>/dev/null || echo macOS").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let osVer = self.runShell("sw_vers -productVersion 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let osBuild = self.runShell("sw_vers -buildVersion 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let kernel = self.runShell("uname -sr 2>/dev/null || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let localIp = self.runShell("ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo 'Offline / Local'").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            let upSec = Int(ProcessInfo.processInfo.systemUptime)
-            let days = upSec / 86400
-            let hrs = (upSec % 86400) / 3600
-            let mins = (upSec % 3600) / 60
-            let uptimeStr = days > 0 ? "\(days)d \(hrs)h \(mins)m" : "\(hrs)h \(mins)m"
-
-            let brewVer = self.runShell("brew --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let swiftVer = self.runShell("swift --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            let gitVer = self.runShell("git --version 2>/dev/null | head -n 1 || true").stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-
-            let resolvedModel = modelName.isEmpty ? (hwModel.isEmpty ? "Mac" : hwModel) : (hwModel.isEmpty ? modelName : "\(modelName) (\(hwModel))")
-            let resolvedChip = !chipName.isEmpty ? chipName : (!cpuBrand.isEmpty ? cpuBrand : archLabel)
-
-            var hwRows: [MacSpecRow] = [
-                MacSpecRow(label: "Model", value: resolvedModel),
-                MacSpecRow(label: "Chip / Processor", value: resolvedChip),
-                MacSpecRow(label: "CPU Cores", value: coreSummary),
-                MacSpecRow(label: "Architecture", value: archLabel),
-                MacSpecRow(label: "Memory (RAM)", value: ramLabel),
-                MacSpecRow(label: "Graphics (GPU)", value: gpuModels.isEmpty ? resolvedChip : gpuModels.joined(separator: " · ")),
-                MacSpecRow(label: "Display(s)", value: displayRes.isEmpty ? "Built-in / External Display" : displayRes.joined(separator: " | ")),
-                MacSpecRow(label: "Boot Disk (/)", value: diskSummary),
-                MacSpecRow(label: "Power / Battery", value: powerSummary)
-            ]
-            if !serialNum.isEmpty {
-                hwRows.append(MacSpecRow(label: "Serial Number", value: serialNum))
-            }
-
-            let postureSummary = [
-                "Firewall: \(self.firewallEnabled == true ? "ON" : "OFF")",
-                "Stealth: \(self.stealthEnabled == true ? "ON" : "OFF")",
-                "FileVault: \(self.fileVaultEnabled == true ? "ON" : "OFF")",
-                "SIP: \(self.sipEnabled == true ? "ON" : "OFF")"
-            ].joined(separator: " · ")
-
-            let swRows: [MacSpecRow] = [
-                MacSpecRow(label: "Operating System", value: "\(osName) \(osVer.isEmpty ? self.currentOSVersion : osVer)\(osBuild.isEmpty ? "" : " (\(osBuild))")"),
-                MacSpecRow(label: "Kernel", value: kernel.isEmpty ? "Darwin" : kernel),
-                MacSpecRow(label: "Computer Name", value: Host.current().localizedName ?? ProcessInfo.processInfo.hostName),
-                MacSpecRow(label: "Current User", value: NSUserName()),
-                MacSpecRow(label: "System Uptime", value: uptimeStr),
-                MacSpecRow(label: "Local IP Address", value: localIp.isEmpty ? "Offline / Local" : localIp),
-                MacSpecRow(label: "Security Posture", value: postureSummary),
-                MacSpecRow(label: "Managed Apps", value: "\(self.items.count) tracked · \(self.loadPinnedTeamIds().count) Team ID(s) pinned"),
-                MacSpecRow(label: "Homebrew", value: brewVer.isEmpty ? "Not installed" : brewVer),
-                MacSpecRow(label: "Swift Toolchain", value: swiftVer.isEmpty ? "Not installed" : swiftVer),
-                MacSpecRow(label: "Git", value: gitVer.isEmpty ? "Not installed" : gitVer)
-            ]
-
+            let sys = self.collectHardwareAndSoftwareSnapshot()
             let df = DateFormatter()
             df.dateFormat = "HH:mm:ss"
             let report = MacSpecsReport(
-                modelTitle: resolvedModel,
-                chipSummary: "\(resolvedChip) · \(memGb) GB RAM",
-                isPortableMac: hasBattery,
-                hardwareRows: hwRows,
-                softwareRows: swRows,
+                modelTitle: sys.modelTitle,
+                chipSummary: sys.chipSummary,
+                isPortableMac: sys.isPortableMac,
+                hardwareRows: sys.hwRows,
+                softwareRows: sys.swRows,
                 collectedAt: df.string(from: Date())
             )
             DispatchQueue.main.async {
@@ -6854,11 +7407,18 @@ struct AppManagementSetupSheet: View {
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(strokeColor, lineWidth: 1))
 
             Text(didOpenSettings
-                ? "System Settings opened — flip Xguard ON, then click Done below."
-                : "Tip: If Xguard isn't listed yet, click '+' at the bottom of that list and select /Applications/Xguard.app.")
+                ? "System Settings opened — flip Xguard ON, then click Verify & Done below."
+                : "Tip: If Xguard isn't listed yet (or after a reinstall), remove any old Xguard entry with '−', click '+', and select /Applications/Xguard.app.")
                 .font(.caption)
                 .foregroundStyle(didOpenSettings ? Color(red: 0.16, green: 0.68, blue: 0.34) : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if let checkMsg = vm.appManagementLiveCheckMessage {
+                Text(checkMsg)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             CenteredWrapLayout(spacing: 8, lineSpacing: 6) {
                 Button("Remind Me Later") {
@@ -6866,10 +7426,11 @@ struct AppManagementSetupSheet: View {
                 }
                 .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
 
-                Button("Done") {
+                Button(vm.isCheckingAppManagement ? "Checking..." : "Verify & Done") {
                     vm.dismissAppManagementPrompt(markDone: true)
                 }
                 .buttonStyle(SoftActionButtonStyle(tone: didOpenSettings ? .lightGreen : .neutralGrey, isNightMode: vm.isNightMode))
+                .disabled(vm.isCheckingAppManagement)
 
                 Button {
                     didOpenSettings = true
@@ -7256,6 +7817,7 @@ struct DashboardView: View {
     @State private var halfSnapHoverWork: DispatchWorkItem?
     @State private var auditExportJSON: Bool = true
     @State private var auditExportCSV: Bool = false
+    @State private var auditIncludeErrorLogs: Bool = true
 
     private var headerBg: Color {
         vm.isNightMode
@@ -7850,9 +8412,7 @@ struct DashboardView: View {
                     .help("Open Privacy & Security → General to click 'Open Anyway' after ad-hoc updates (no Apple Developer ID needed)")
 
                     Button("App Management…") {
-                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
-                            NSWorkspace.shared.open(u)
-                        }
+                        vm.openAppManagementSettings()
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
                     .help("Allow Xguard in Privacy & Security → App Management to unlock 0-prompt updates & rollback")
@@ -7956,18 +8516,42 @@ struct DashboardView: View {
                             .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
                             .disabled(vm.isUpdating)
                         }
-                        Button("Return to Apps") {
-                            vm.showCubeFace(.main)
-                        }
-                        .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
                     }
                     .padding(12)
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardBg))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(dividerColor, lineWidth: 1))
                 }
+
+                updateLogToggleCard
             }
             .padding(20)
         }
+    }
+
+    private var firewallSettingsUrls: [String] {
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 13 {
+            return [
+                "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall",
+                "x-apple.systempreferences:com.apple.Network-Settings.extension"
+            ]
+        }
+        return [
+            "x-apple.systempreferences:com.apple.preference.security?Firewall",
+            "x-apple.systempreferences:com.apple.Network-Settings.extension"
+        ]
+    }
+
+    private var fileVaultSettingsUrls: [String] {
+        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 13 {
+            return [
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?FileVault",
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+            ]
+        }
+        return [
+            "x-apple.systempreferences:com.apple.preference.security?FDE",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?FileVault"
+        ]
     }
 
     private func openSystemSettingsUrls(_ candidates: [String]) {
@@ -8053,8 +8637,9 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
-    private var exportComplianceSnapshotCard: some View {
+    private var exportAuditSnapshotCard: some View {
         let exportTitle: String = {
+            if vm.isExportingAudit { return "Collecting Snapshot…" }
             if auditExportJSON && auditExportCSV { return "Export JSON + CSV…" }
             if auditExportJSON { return "Export JSON…" }
             if auditExportCSV { return "Export CSV…" }
@@ -8066,7 +8651,7 @@ struct DashboardView: View {
             HStack(spacing: 8) {
                 Image(systemName: "doc.text.magnifyingglass")
                     .foregroundStyle(Color.accentColor)
-                Text("Export Compliance Snapshot")
+                Text("Export Audit Snapshot")
                     .font(.subheadline.weight(.bold))
                 Spacer()
             }
@@ -8077,7 +8662,7 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("JSON Report (.json)")
                         .font(.subheadline.weight(.medium))
-                    Text("Structured snapshot: 7 macOS posture probes, Time Machine, active agents, pinned Team IDs & app inventory.")
+                    Text("Grouped Hardware (CPU, RAM & slots, Disk, GPU, Displays, Network IP) + Software (OS, Uptime, Startup Apps, all Agents, 7 security probes, Apps).")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -8091,7 +8676,21 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("CSV Spreadsheet (.csv)")
                         .font(.subheadline.weight(.medium))
-                    Text("Spreadsheet-ready rows for Numbers, Excel, or compliance tickets.")
+                    Text("Spreadsheet-ready rows grouped by Hardware, Software, Agents, Startup Items, Apps & Error Logs.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Divider()
+
+            Toggle(isOn: $auditIncludeErrorLogs) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Include Console & Crash Error Logs")
+                        .font(.subheadline.weight(.medium))
+                    Text("Recent macOS Console/Unified Log errors & faults (last 30 min), crash reports (last 7 days), and Xguard updater errors.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -8103,22 +8702,29 @@ struct DashboardView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Included in Snapshot")
+                    Text("Included in Audit Snapshot")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
-                    Text("7 Mac security probes · \(activeAgentsCount) active agents · \(vm.selfUpdateRows.count) audit checks · \(vm.items.count) apps")
+                    Text("Hardware & Software specs · 7 security probes · \(vm.launchAgents.count) agents (\(activeAgentsCount) active) · \(vm.startupApps.count) startup apps · \(vm.items.count) apps\(auditIncludeErrorLogs ? " · Console/Crash logs" : "")")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 HStack {
+                    if vm.isExportingAudit {
+                        ProgressView().controlSize(.small)
+                    }
                     Spacer()
                     Button {
-                        vm.exportSecurityAuditFormats(includeJSON: auditExportJSON, includeCSV: auditExportCSV)
+                        vm.exportSecurityAuditFormats(
+                            includeJSON: auditExportJSON,
+                            includeCSV: auditExportCSV,
+                            includeErrorLogs: auditIncludeErrorLogs
+                        )
                     } label: {
                         Label(exportTitle, systemImage: "square.and.arrow.up")
                     }
                     .buttonStyle(SoftActionButtonStyle(tone: .lightBlue, isNightMode: vm.isNightMode))
-                    .disabled(!auditExportJSON && !auditExportCSV)
+                    .disabled((!auditExportJSON && !auditExportCSV) || vm.isExportingAudit)
                 }
             }
 
@@ -8151,14 +8757,8 @@ struct DashboardView: View {
             vm.timeMachineEnabled
         ].filter { $0 == true }.count
         let useTwoCols = (width >= 760)
-        let firewallUrls = [
-            "x-apple.systempreferences:com.apple.preference.security?Firewall",
-            "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
-        ]
-        let fileVaultUrls = [
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?FileVault",
-            "x-apple.systempreferences:com.apple.preference.security?FDE"
-        ]
+        let firewallUrls = firewallSettingsUrls
+        let fileVaultUrls = fileVaultSettingsUrls
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -8347,6 +8947,8 @@ struct DashboardView: View {
                 .padding(16)
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(cardBg))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(dividerColor, lineWidth: 1))
+
+                exportAuditSnapshotCard
             }
             .padding(20)
         }
@@ -8506,7 +9108,7 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Live Update Log")
                         .font(.subheadline.weight(.bold))
-                    Text("Show live update, brew, and audit log drawer at the bottom of Xguard (⌘L).")
+                    Text("Show live update, brew, and audit log drawer at the bottom of Update Xguard (⌘L). Automatically hides on other panels until you return here.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -8521,7 +9123,7 @@ struct DashboardView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .help("Show or hide the live update output drawer at the bottom of Xguard")
+                .help("Show or hide the live update log drawer at the bottom of Update Xguard")
             }
         }
         .padding(14)
@@ -9322,8 +9924,6 @@ struct DashboardView: View {
 
                         VStack(alignment: .leading, spacing: 12) {
                             startupAppsCard
-                            updateLogToggleCard
-                            exportComplianceSnapshotCard
                         }
                         .frame(width: min(max(width * 0.41, 310), 430), alignment: .topLeading)
                     }
@@ -9334,11 +9934,6 @@ struct DashboardView: View {
                             .fill(dividerColor)
                             .frame(height: 1)
                         startupAppsCard
-                        Rectangle()
-                            .fill(dividerColor)
-                            .frame(height: 1)
-                        updateLogToggleCard
-                        exportComplianceSnapshotCard
                     }
                 }
             }
@@ -10373,29 +10968,20 @@ struct DashboardView: View {
                 label: "Firewall",
                 isActive: vm.firewallEnabled,
                 detail: vm.firewallDetail,
-                settingsUrls: [
-                    "x-apple.systempreferences:com.apple.preference.security?Firewall",
-                    "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
-                ]
+                settingsUrls: firewallSettingsUrls
             )
             securityLedLinkButton(
                 label: "Stealth",
                 isActive: vm.stealthEnabled,
                 detail: vm.stealthDetail,
-                settingsUrls: [
-                    "x-apple.systempreferences:com.apple.preference.security?Firewall",
-                    "x-apple.systempreferences:com.apple.Network-Settings.extension?Firewall"
-                ],
-                hintSuffix: " (Firewall → Options…)"
+                settingsUrls: firewallSettingsUrls,
+                hintSuffix: " (Network → Firewall → Options…)"
             )
             securityLedLinkButton(
                 label: "FileVault",
                 isActive: vm.fileVaultEnabled,
                 detail: vm.fileVaultDetail,
-                settingsUrls: [
-                    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?FileVault",
-                    "x-apple.systempreferences:com.apple.preference.security?FDE"
-                ]
+                settingsUrls: fileVaultSettingsUrls
             )
             securityLedDisplay(label: "Gatekeeper", isActive: vm.gatekeeperEnabled, detail: vm.gatekeeperDetail)
             securityLedDisplay(label: "XProtect", isActive: vm.xprotectEnabled, detail: vm.xprotectDetail)
@@ -10518,7 +11104,7 @@ struct DashboardView: View {
                 tone: vm.activeCubeFace == .updates || vm.pendingReleaseVer != nil ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("Rotate to Update Xguard (⌘U)")
+            .help("Rotate to Update Xguard & Live Update Log (⌘U)")
 
             Button {
                 vm.showCubeFace(.myMac, toggleIfSame: true)
@@ -10530,7 +11116,7 @@ struct DashboardView: View {
                 tone: vm.activeCubeFace == .myMac || vm.activeCubeFace == .audit ? .lightBlue : .neutralGrey,
                 isNightMode: vm.isNightMode
             ))
-            .help("My Mac — Hardware & Software Specs, Audit, Terminal, Startup Apps & Export Compliance")
+            .help("My Mac — Hardware & Software Specs, Audit, Terminal & Startup Apps")
 
             Button {
                 vm.toggleNightMode()
@@ -10696,7 +11282,7 @@ struct DashboardView: View {
                 .clipped()
             }
 
-            if vm.showLog {
+            if vm.showLog && vm.activeCubeFace == .updates {
                 Rectangle()
                     .fill(dividerColor)
                     .frame(height: 1)
@@ -10726,6 +11312,11 @@ struct DashboardView: View {
         .onReceive(vm.$searchFocusTick.dropFirst()) { _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 isSearchFocused = true
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !vm.appManagementConfirmed || vm.showAppManagementPrompt {
+                vm.verifyAppManagementPermission(presentSheetIfMissing: false, initiatedByUser: false)
             }
         }
         .onAppear {
@@ -10980,6 +11571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openUpdateLog() {
         vm.loadScheduledLogIfNeeded()
         vm.showLog = true
+        vm.showCubeFace(.updates)
         openDashboard()
     }
 
