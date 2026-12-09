@@ -2657,7 +2657,8 @@ final class UpdaterViewModel: ObservableObject {
                                 if let sp = self.checkSparkleFeed(customRaw, allowPrerelease: wantsPre, requireArm64IfAvailable: installedHasArm64) {
                                     latestVer = sp.version
                                     latestBuild = sp.build
-                                    if let sDl = sp.downloadUrl { dlUrl = sDl }
+                                    if !sp.downloadUrl.isEmpty { dlUrl = sp.downloadUrl }
+                                    sha256Hex = nil
                                     managerLabel = "Custom Feed"
                                     outdated = DepItemCompare.isNewer(
                                         latest: sp.version,
