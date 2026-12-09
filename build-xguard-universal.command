@@ -4948,10 +4948,16 @@ final class UpdaterViewModel: ObservableObject {
     private func measureTrashBytes() -> Int64 {
         let trashPath = homePath(".Trash")
         let fm = FileManager.default
-        guard fm.fileExists(atPath: trashPath),
-              let enumerator = fm.enumerator(atPath: trashPath) else {
-            return 0
+        guard fm.fileExists(atPath: trashPath) else { return -1 }
+        let topEntries: [String]
+        do {
+            topEntries = try fm.contentsOfDirectory(atPath: trashPath).filter { $0 != ".DS_Store" }
+        } catch {
+            // macOS TCC blocks direct ~/.Trash enumeration without Full Disk Access — let Finder handle it
+            return -1
         }
+        if topEntries.isEmpty { return 0 }
+        guard let enumerator = fm.enumerator(atPath: trashPath) else { return -1 }
         var total: Int64 = 0
         var scanned = 0
         while let rel = enumerator.nextObject() as? String {
@@ -4965,7 +4971,7 @@ final class UpdaterViewModel: ObservableObject {
                 total += sz.int64Value
             }
         }
-        return total
+        return max(total, 1)
     }
 
     private func findSmartctlBinary() -> String? {
@@ -4991,7 +4997,14 @@ final class UpdaterViewModel: ObservableObject {
             let fmt = ByteCountFormatter()
             fmt.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
             fmt.countStyle = .file
-            let trashLabel = trashBytes == 0 ? "Empty" : fmt.string(fromByteCount: trashBytes)
+            let trashLabel: String
+            if trashBytes < 0 {
+                trashLabel = "Finder"
+            } else if trashBytes == 0 {
+                trashLabel = "Empty"
+            } else {
+                trashLabel = fmt.string(fromByteCount: trashBytes)
+            }
 
             let rootRes = self.runShell("/usr/sbin/diskutil info -plist / 2>/dev/null")
             let dataRes = self.runShell("/usr/sbin/diskutil info -plist /System/Volumes/Data 2>/dev/null")
@@ -5165,22 +5178,25 @@ final class UpdaterViewModel: ObservableObject {
 
     func emptyMacTrash() {
         guard !isEmptyingTrash else { return }
-        let trashSize = diskHealth?.trashSizeLabel ?? "Trash"
+        let knownBytes = diskHealth?.trashBytes ?? -1
+        let sizePart = (knownBytes > 0 && diskHealth != nil) ? " (\(diskHealth!.trashSizeLabel))" : ""
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Empty Mac Trash (\(trashSize))?"
-        alert.informativeText = "All files currently in your Trash will be permanently erased to reclaim disk space. This cannot be undone."
+        alert.messageText = "Empty Mac Trash\(sizePart)?"
+        alert.informativeText = "All files currently in your Trash will be permanently erased via Finder to reclaim disk space. This cannot be undone."
         alert.addButton(withTitle: "Empty Trash")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         isEmptyingTrash = true
-        statusMessage = "Emptying Mac Trash..."
+        statusMessage = "Emptying Mac Trash via Finder..."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let osa = self.runShell("/usr/bin/osascript -e 'tell application \"Finder\" to empty trash' 2>&1")
+            let osaMsg = (osa.stdout + " " + osa.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
             var ok = (osa.status == 0)
-            if !ok {
+            let automationDenied = !ok && (osaMsg.contains("-1743") || osaMsg.lowercased().contains("not authorized") || osaMsg.lowercased().contains("not permitted"))
+            if !ok && !automationDenied {
                 let trashPath = self.homePath(".Trash")
                 let fm = FileManager.default
                 if let entries = try? fm.contentsOfDirectory(atPath: trashPath) {
@@ -5195,12 +5211,28 @@ final class UpdaterViewModel: ObservableObject {
                     ok = removedAny
                 }
             }
+            if ok { usleep(350_000) }
             DispatchQueue.main.async {
                 self.isEmptyingTrash = false
-                self.statusMessage = ok
-                    ? "Trash emptied cleanly — refreshing storage metrics."
-                    : "Some locked Trash items could not be removed (try Finder → Empty Trash)."
-                self.loadDiskHealth()
+                if ok {
+                    self.statusMessage = "Trash emptied cleanly via Finder — refreshing storage metrics."
+                    self.loadDiskHealth()
+                } else if automationDenied {
+                    self.statusMessage = "macOS Automation permission required so Xguard can ask Finder to empty Trash."
+                    let permAlert = NSAlert()
+                    permAlert.alertStyle = .informational
+                    permAlert.messageText = "Finder Automation Permission Needed"
+                    permAlert.informativeText = "To empty the Trash without needing Full Disk Access, macOS requires allowing Xguard to control Finder under Privacy & Security → Automation."
+                    permAlert.addButton(withTitle: "Open Automation Settings…")
+                    permAlert.addButton(withTitle: "Cancel")
+                    if permAlert.runModal() == .alertFirstButtonReturn,
+                       let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                        NSWorkspace.shared.open(url)
+                    }
+                } else {
+                    self.statusMessage = "Some locked Trash items could not be removed (try Finder → Empty Trash)."
+                    self.loadDiskHealth()
+                }
             }
         }
     }
@@ -5389,34 +5421,76 @@ final class UpdaterViewModel: ObservableObject {
         }
     }
 
-    func openActivityMonitorTopCPU() {
+    func openActivityMonitor(tab: Int) {
+        let isNetwork = (tab == 4)
+        let targetTab = isNetwork ? 4 : 0
+        let sortCol = isNetwork ? "bytesIn" : "CPUUsage"
+        let label = isNetwork ? "Network" : "CPU (sorted by highest load)"
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            _ = self.runShell("/usr/bin/defaults write com.apple.ActivityMonitor SelectedTab -int 0")
-            _ = self.runShell("/usr/bin/defaults write com.apple.ActivityMonitor SortColumn -string 'CPUUsage'")
-            _ = self.runShell("/usr/bin/defaults write com.apple.ActivityMonitor SortDirection -int 0")
-            _ = self.runShell("/usr/bin/defaults write com.apple.ActivityMonitor ShowCategory -int 100")
+
+            // 1. Gracefully close any running Activity Monitor instance so macOS applies the fresh tab & sort
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.ActivityMonitor")
+            if !running.isEmpty {
+                DispatchQueue.main.async {
+                    for app in running where !app.isTerminated {
+                        _ = app.terminate()
+                    }
+                }
+                let deadline = Date().addingTimeInterval(1.4)
+                while Date() < deadline {
+                    if running.allSatisfy({ $0.isTerminated }) { break }
+                    usleep(80_000)
+                }
+            }
+
+            // 2. Remove saved window state so macOS Resume does not restore the previous tab (e.g. Network)
+            let fm = FileManager.default
+            let savedStates = [
+                self.homePath("Library/Saved Application State/com.apple.ActivityMonitor.savedState"),
+                self.homePath("Library/Containers/com.apple.ActivityMonitor/Data/Library/Saved Application State/com.apple.ActivityMonitor.savedState")
+            ]
+            for st in savedStates where fm.fileExists(atPath: st) {
+                try? fm.removeItem(atPath: st)
+            }
+
+            // 3. Write Activity Monitor tab & sort preferences (standard + container plist if present)
+            let domain = "com.apple.ActivityMonitor"
+            var targets = [domain]
+            let containerPlist = self.homePath("Library/Containers/com.apple.ActivityMonitor/Data/Library/Preferences/com.apple.ActivityMonitor")
+            if fm.fileExists(atPath: containerPlist + ".plist") {
+                targets.append(containerPlist)
+            }
+            for t in targets {
+                let esc = self.shellEscape(t)
+                _ = self.runShell("/usr/bin/defaults write " + esc + " OpenMainWindow -bool true")
+                _ = self.runShell("/usr/bin/defaults write " + esc + " NSQuitAlwaysKeepsWindows -bool false")
+                _ = self.runShell("/usr/bin/defaults write " + esc + " SelectedTab -int \(targetTab)")
+                _ = self.runShell("/usr/bin/defaults write " + esc + " CurrentTab -int \(targetTab)")
+                _ = self.runShell("/usr/bin/defaults write " + esc + " ShowCategory -int 100")
+                _ = self.runShell("/usr/bin/defaults write " + esc + " SortColumn -string " + self.shellEscape(sortCol))
+                _ = self.runShell("/usr/bin/defaults write " + esc + " SortDirection -int 0")
+            }
+            CFPreferencesAppSynchronize(domain as CFString)
+            usleep(180_000)
+
+            // 4. Launch fresh Activity Monitor window on requested tab
             DispatchQueue.main.async {
                 let url = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
                 let cfg = NSWorkspace.OpenConfiguration()
                 cfg.activates = true
                 NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
-                self.statusMessage = "Opened Activity Monitor on CPU tab sorted by highest load."
+                self.statusMessage = "Opened Activity Monitor on \(label) tab."
             }
         }
     }
 
-    func runRamReliefInTerminal(includeDnsFlush: Bool = false) {
-        let cmd = includeDnsFlush
-            ? "sudo purge && dscacheutil -flushcache && sudo killall -HUP mDNSResponder"
-            : "sudo purge"
-        let explain = includeDnsFlush
-            ? "Flushes inactive macOS disk/file caches from RAM (sudo purge) and clears the local DNS resolver cache without closing any of your open applications."
-            : "Flushes inactive macOS disk/file caches from RAM (sudo purge) without closing any of your open applications. Note: macOS naturally re-populates file caches over time — for heavy memory pressure, quitting large unused apps above frees real RAM."
+    func runDnsFlushInTerminal() {
         runCommandInAppleTerminal(
-            title: includeDnsFlush ? "RAM Relief + DNS Cache Flush" : "RAM Cache Relief (sudo purge)",
-            explanation: explain,
-            command: cmd,
+            title: "DNS Cache Flush",
+            explanation: "Clears the local macOS DNS resolver cache (dscacheutil & mDNSResponder) to resolve stale hostnames or network lookup issues without closing any apps.",
+            command: "sudo dscacheutil -flushcache && sudo killall -HUP mDNSResponder",
             confirmBeforeRun: true
         )
     }
@@ -11219,7 +11293,7 @@ struct DashboardView: View {
             HStack(spacing: 8) {
                 Image(systemName: "gauge.with.dots.needle.67percent")
                     .foregroundStyle(pressureColor)
-                Text("RAM / Relief & System Load")
+                Text("System Load & Live Monitor")
                     .font(.subheadline.weight(.bold))
                 Spacer()
                 if let snap = snap {
@@ -11310,7 +11384,7 @@ struct DashboardView: View {
 
                     CenteredWrapLayout(spacing: 7, lineSpacing: 6) {
                         Button {
-                            vm.openActivityMonitorTopCPU()
+                            vm.openActivityMonitor(tab: 0)
                         } label: {
                             Label("Activity Monitor (Top CPU)", systemImage: "cpu")
                         }
@@ -11318,20 +11392,20 @@ struct DashboardView: View {
                         .help("Open macOS Activity Monitor directly on the CPU tab sorted by highest load")
 
                         Button {
-                            vm.runRamReliefInTerminal(includeDnsFlush: false)
+                            vm.openActivityMonitor(tab: 4)
                         } label: {
-                            Label("RAM Relief", systemImage: "memorychip")
+                            Label("Activity Monitor (Network)", systemImage: "network")
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: .lightGreen, isNightMode: vm.isNightMode))
-                        .help("Open Terminal with explanation and flush inactive disk caches via sudo purge")
+                        .help("Open macOS Activity Monitor directly on the Network tab")
 
                         Button {
-                            vm.runRamReliefInTerminal(includeDnsFlush: true)
+                            vm.runDnsFlushInTerminal()
                         } label: {
-                            Label("RAM + DNS Flush", systemImage: "network")
+                            Label("DNS Flush", systemImage: "arrow.triangle.2.circlepath")
                         }
                         .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                        .help("Flush inactive file caches (sudo purge) and clear macOS DNS cache in Terminal")
+                        .help("Clear the local macOS DNS resolver cache in Terminal")
                     }
                     .padding(.top, 2)
                 }
@@ -12036,17 +12110,9 @@ struct DashboardView: View {
                                 .foregroundStyle(Color.red)
                         }
                     } else {
-                        HStack(spacing: 8) {
-                            Text("Basic macOS SMART active. Install smartmontools (smartctl) for DriveDx-style SSD wear %, TBW & temperature.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Enable Full SMART…") {
-                                vm.installSmartmontoolsViaTerminal()
-                            }
-                            .buttonStyle(SoftActionButtonStyle(tone: .neutralGrey, isNightMode: vm.isNightMode))
-                            .help("Install smartmontools via Homebrew in Terminal to unlock full NVMe/SSD wear & temperature metrics")
-                        }
+                        Text("Basic macOS SMART active. Install smartmontools (smartctl) via Homebrew to display DriveDx-style SSD wear %, TBW & temperature.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
             } else if vm.isLoadingDiskHealth {
@@ -12063,12 +12129,17 @@ struct DashboardView: View {
                 Button {
                     vm.emptyMacTrash()
                 } label: {
-                    let tLabel = vm.diskHealth.map { $0.trashBytes > 0 ? "Empty Trash (\($0.trashSizeLabel))" : "Trash Empty" } ?? "Empty Trash"
+                    let tLabel: String = {
+                        if let h = vm.diskHealth, h.trashBytes > 0 {
+                            return "Empty Trash (\(h.trashSizeLabel))"
+                        }
+                        return "Empty Trash"
+                    }()
                     Label(vm.isEmptyingTrash ? "Emptying..." : tLabel, systemImage: "trash.fill")
                 }
-                .buttonStyle(SoftActionButtonStyle(tone: (vm.diskHealth?.trashBytes ?? 0) > 0 ? .lightOrange : .neutralGrey, isNightMode: vm.isNightMode))
-                .disabled(vm.isEmptyingTrash || (vm.diskHealth?.trashBytes == 0))
-                .help("Permanently empty ~/.Trash to immediately reclaim disk space")
+                .buttonStyle(SoftActionButtonStyle(tone: .lightOrange, isNightMode: vm.isNightMode))
+                .disabled(vm.isEmptyingTrash)
+                .help("Permanently empty Mac Trash via Finder to immediately reclaim disk space")
 
                 Button {
                     vm.showDiskRepairSheet = true
