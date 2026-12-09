@@ -5489,7 +5489,7 @@ final class UpdaterViewModel: ObservableObject {
         startupSnapshot: [StartupAppItem],
         itemsSnapshot: [DepItem],
         selfUpdateSnapshot: [SelfUpdateAuditRow],
-        pinnedTeamsSnapshot: [String]
+        pinnedTeamsSnapshot: [String: String]
     ) -> (jsonPayload: [String: Any], csvText: String) {
         let isoNow = ISO8601DateFormatter().string(from: Date())
         let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
